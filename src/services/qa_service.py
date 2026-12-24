@@ -326,7 +326,7 @@ class QAService:
         return self._simple_question_redis
 
     def get_simple_nutri_questions(
-        self, language: str = "en"
+        self, language: str = "en", _retry: bool = False
     ) -> SimpleNutriQuestionsResponse:
         """Return 4 starter nutrition questions with strict Redis caching."""
         language = normalize_language(language)
@@ -366,44 +366,61 @@ class QAService:
                 "Redis is required for starter question caching but is unavailable."
             ) from e
 
-        generated_questions = self._generate_simple_nutri_questions(
-            count=4, language=language
-        )
-        response = SimpleNutriQuestionsResponse(
-            questions=generated_questions,
-            generated_at=datetime.now().isoformat(),
-            cache_hit=False,
-        )
-
-        self._persist_simple_questions_generation(
-            cache_key=cache_key,
-            questions=response.questions,
-            generated_at=response.generated_at,
-            model=SIMPLE_NUTRI_QUESTION_MODEL,
-            count=4,
-        )
-
+        # One generation per key at a time, within the caller's hourly budget;
+        # everyone else waits for that result or gets the static fallback.
+        gate = self._learn_gate(cache_key, self._learn_caller(None))
+        if gate == "busy" and not _retry and self._wait_for_learn_cache(cache_key):
+            return self.get_simple_nutri_questions(language=language, _retry=True)
+        if gate != "go":
+            return SimpleNutriQuestionsResponse(
+                questions=self._generate_fallback_questions(count=4, language=language),
+                generated_at=datetime.now().isoformat(),
+                cache_hit=False,
+            )
         try:
-            self.simple_question_redis.setex(
-                cache_key,
-                TTL_SIMPLE_NUTRI_QUESTIONS,
-                json.dumps(response.model_dump()),
+            generated_questions = self._generate_simple_nutri_questions(
+                count=4, language=language
             )
-        except Exception as e:
-            logger.error(
-                "Redis write failed for starter questions cache key %s: %s",
-                cache_key,
-                e,
-                exc_info=True,
+            response = SimpleNutriQuestionsResponse(
+                questions=generated_questions,
+                generated_at=datetime.now().isoformat(),
+                cache_hit=False,
             )
-            raise RuntimeError(
-                "Redis is required for starter question caching but is unavailable."
-            ) from e
 
-        return response
+            self._persist_simple_questions_generation(
+                cache_key=cache_key,
+                questions=response.questions,
+                generated_at=response.generated_at,
+                model=SIMPLE_NUTRI_QUESTION_MODEL,
+                count=4,
+            )
+
+            try:
+                self.simple_question_redis.setex(
+                    cache_key,
+                    TTL_SIMPLE_NUTRI_QUESTIONS,
+                    json.dumps(response.model_dump()),
+                )
+            except Exception as e:
+                logger.error(
+                    "Redis write failed for starter questions cache key %s: %s",
+                    cache_key,
+                    e,
+                    exc_info=True,
+                )
+                raise RuntimeError(
+                    "Redis is required for starter question caching but is unavailable."
+                ) from e
+
+            return response
+        finally:
+            self._learn_release(cache_key)
 
     def get_tips_of_the_day(
-        self, member_id: Optional[str] = None, language: str = "en"
+        self,
+        member_id: Optional[str] = None,
+        language: str = "en",
+        _retry: bool = False,
     ) -> TipsOfTheDayResponse:
         """Return 2 tips + 2 did-you-know facts with strict Redis caching.
 
@@ -483,69 +500,88 @@ class QAService:
                 "Redis is required for tips caching but is unavailable."
             ) from e
 
-        generated_payload = self._generate_tips_of_the_day(
-            tips_count=tips_count,
-            did_you_know_count=did_you_know_count,
-            member_context=member_context,
-            language=language,
-        )
-        generated_payload = self._normalize_tips_payload(
-            generated_payload,
-            tips_count=tips_count,
-            did_you_know_count=did_you_know_count,
-            language=language,
-        )
-        did_you_know_detail, tips_detail = self._normalize_tip_details(
-            generated_payload,
-            tips_count=tips_count,
-            did_you_know_count=did_you_know_count,
-            language=language,
-        )
-        response = TipsOfTheDayResponse(
-            did_you_know=generated_payload["did_you_know"],
-            tips=generated_payload["tips"],
-            did_you_know_detail=did_you_know_detail,
-            tips_detail=tips_detail,
-            generated_at=datetime.now().isoformat(),
-            cache_hit=False,
-        )
-
-        self._persist_tips_generation(
-            cache_key=cache_key,
-            tips=response.tips,
-            did_you_know=response.did_you_know,
-            tips_detail=[d.model_dump() for d in response.tips_detail],
-            did_you_know_detail=[d.model_dump() for d in response.did_you_know_detail],
-            generated_at=response.generated_at,
-            model=SIMPLE_NUTRI_QUESTION_MODEL,
-            tips_count=tips_count,
-            did_you_know_count=did_you_know_count,
-        )
-
+        # One generation per key at a time (no stampede at every expiry), and
+        # at most QA_LEARN_GENERATIONS_PER_HOUR generations per caller: a
+        # request over either limit waits for the running generation or gets
+        # the static tips, uncached and without a database row.
+        gate = self._learn_gate(cache_key, self._learn_caller(member_id))
+        if gate == "busy" and not _retry and self._wait_for_learn_cache(cache_key):
+            return self.get_tips_of_the_day(
+                member_id=member_id, language=language, _retry=True
+            )
+        if gate != "go":
+            return self._fallback_tips_response(
+                tips_count=tips_count,
+                did_you_know_count=did_you_know_count,
+                language=language,
+            )
         try:
-            self.simple_question_redis.setex(
-                cache_key,
-                TTL_TIPS_OF_THE_DAY,
-                json.dumps(response.model_dump()),
+            generated_payload = self._generate_tips_of_the_day(
+                tips_count=tips_count,
+                did_you_know_count=did_you_know_count,
+                member_context=member_context,
+                language=language,
             )
-        except Exception as e:
-            logger.error(
-                "Redis write failed for tips cache key %s: %s",
-                cache_key,
-                e,
-                exc_info=True,
+            generated_payload = self._normalize_tips_payload(
+                generated_payload,
+                tips_count=tips_count,
+                did_you_know_count=did_you_know_count,
+                language=language,
             )
-            raise RuntimeError(
-                "Redis is required for tips caching but is unavailable."
-            ) from e
+            did_you_know_detail, tips_detail = self._normalize_tip_details(
+                generated_payload,
+                tips_count=tips_count,
+                did_you_know_count=did_you_know_count,
+                language=language,
+            )
+            response = TipsOfTheDayResponse(
+                did_you_know=generated_payload["did_you_know"],
+                tips=generated_payload["tips"],
+                did_you_know_detail=did_you_know_detail,
+                tips_detail=tips_detail,
+                generated_at=datetime.now().isoformat(),
+                cache_hit=False,
+            )
 
-        return response
+            self._persist_tips_generation(
+                cache_key=cache_key,
+                tips=response.tips,
+                did_you_know=response.did_you_know,
+                tips_detail=[d.model_dump() for d in response.tips_detail],
+                did_you_know_detail=[d.model_dump() for d in response.did_you_know_detail],
+                generated_at=response.generated_at,
+                model=SIMPLE_NUTRI_QUESTION_MODEL,
+                tips_count=tips_count,
+                did_you_know_count=did_you_know_count,
+            )
+
+            try:
+                self.simple_question_redis.setex(
+                    cache_key,
+                    TTL_TIPS_OF_THE_DAY,
+                    json.dumps(response.model_dump()),
+                )
+            except Exception as e:
+                logger.error(
+                    "Redis write failed for tips cache key %s: %s",
+                    cache_key,
+                    e,
+                    exc_info=True,
+                )
+                raise RuntimeError(
+                    "Redis is required for tips caching but is unavailable."
+                ) from e
+
+            return response
+        finally:
+            self._learn_release(cache_key)
 
     def get_daily_quiz(
         self,
         member_id: Optional[str] = None,
         language: str = "en",
         count: int = QUIZ_COUNT_DEFAULT,
+        _retry: bool = False,
     ) -> DailyQuizResponse:
         """A few grounded multiple-choice questions, the same all day.
 
@@ -583,27 +619,139 @@ class QAService:
         except Exception as e:
             logger.warning("Daily quiz cache read failed for %s: %s", cache_key, e)
 
-        questions = self._generate_daily_quiz(
-            count=count, member_context=member_context, language=language
+        gate = self._learn_gate(cache_key, self._learn_caller(member_id))
+        if gate == "busy" and not _retry and self._wait_for_learn_cache(cache_key):
+            return self.get_daily_quiz(
+                member_id=member_id, language=language, count=count, _retry=True
+            )
+        if gate != "go":
+            # Empty, not an error: the reader's page falls back to its own.
+            return DailyQuizResponse(
+                questions=[], generated_at=datetime.now().isoformat(), cache_hit=False
+            )
+        try:
+            questions = self._generate_daily_quiz(
+                count=count, member_context=member_context, language=language
+            )
+            response = DailyQuizResponse(
+                questions=[QuizItem(**q) for q in questions],
+                generated_at=datetime.now().isoformat(),
+                cache_hit=False,
+            )
+            if response.questions:
+                # Today's sources go to the back of the queue for two weeks.
+                self._learn_remember(
+                    "quiz", [q.evidence.urn for q in response.questions if q.evidence]
+                )
+                # An empty quiz is not cached: the next request tries again.
+                try:
+                    self.simple_question_redis.setex(
+                        cache_key, TTL_DAILY_QUIZ, json.dumps(response.model_dump())
+                    )
+                except Exception as e:
+                    logger.warning("Daily quiz cache write failed for %s: %s", cache_key, e)
+            return response
+        finally:
+            self._learn_release(cache_key)
+
+    # ------------------------------------------------- learn generation gate --
+    #
+    # Tips, the daily quiz and the starter questions each cost several model
+    # calls per generation, and every generation also wrote a database row and
+    # (tips, quiz) pushed its sources to the back of the shared rotation. Any
+    # cache miss generated, concurrent misses all generated, and `language`
+    # used to be free text in the key. Language is now normalised; these
+    # bound the rest.
+
+    LEARN_LOCK_SECONDS = 120
+    LEARN_WAIT_SECONDS = 20.0
+    LEARN_WAIT_POLL_SECONDS = 0.5
+
+    @staticmethod
+    def _learn_caller(member_id: Optional[str]) -> str:
+        """Whose hourly generation budget a request spends."""
+        import hashlib
+
+        import identity
+
+        who = identity.current()
+        raw = f"user:{who.sub}" if who else (f"member:{member_id}" if member_id else "anonymous")
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
+
+    def _learn_gate(self, cache_key: str, caller: str) -> str:
+        """'go' (this request generates, holding the key's lock), 'busy' or 'limited'.
+
+        Fails open ('go') when Redis is unreachable, i.e. exactly the previous
+        behaviour; those paths already need Redis for their cache.
+        """
+        try:
+            redis_client = self.simple_question_redis
+            if not redis_client.set(
+                f"lock:{cache_key}", "1", nx=True, ex=self.LEARN_LOCK_SECONDS
+            ):
+                return "busy"
+            limit = int(config.settings.get("QA_LEARN_GENERATIONS_PER_HOUR", 30) or 0)
+            if limit > 0:
+                bucket = f"learn_gen:{caller}:{int(time.time() // 3600)}"
+                used = int(redis_client.incr(bucket))
+                if used == 1:
+                    redis_client.expire(bucket, 3700)
+                if used > limit:
+                    redis_client.delete(f"lock:{cache_key}")
+                    logger.warning("learn.generation_budget_exhausted")
+                    return "limited"
+            return "go"
+        except Exception as exc:
+            logger.warning("learn.gate_unavailable: %s", exc.__class__.__name__)
+            return "go"
+
+    def _learn_release(self, cache_key: str) -> None:
+        with suppress(Exception):
+            self.simple_question_redis.delete(f"lock:{cache_key}")
+
+    def _wait_for_learn_cache(self, cache_key: str) -> bool:
+        """Wait (bounded) for the generation another request is running."""
+        deadline = time.monotonic() + self.LEARN_WAIT_SECONDS
+        while time.monotonic() < deadline:
+            try:
+                if self.simple_question_redis.get(cache_key):
+                    return True
+                if not self.simple_question_redis.get(f"lock:{cache_key}"):
+                    return bool(self.simple_question_redis.get(cache_key))
+            except Exception:
+                return False
+            time.sleep(self.LEARN_WAIT_POLL_SECONDS)
+        return False
+
+    def _fallback_tips_response(
+        self, *, tips_count: int, did_you_know_count: int, language: str
+    ) -> TipsOfTheDayResponse:
+        payload = self._normalize_tips_payload(
+            self._format_tips_payload(
+                self._generate_fallback_tips(
+                    tips_count=tips_count, did_you_know_count=did_you_know_count
+                ),
+                tips_count=tips_count,
+                did_you_know_count=did_you_know_count,
+            ),
+            tips_count=tips_count,
+            did_you_know_count=did_you_know_count,
+            language=language,
         )
-        response = DailyQuizResponse(
-            questions=[QuizItem(**q) for q in questions],
+        did_you_know_detail, tips_detail = self._normalize_tip_details(
+            payload,
+            tips_count=tips_count,
+            did_you_know_count=did_you_know_count,
+            language=language,
+        )
+        return TipsOfTheDayResponse(
+            did_you_know=payload["did_you_know"],
+            tips=payload["tips"],
+            did_you_know_detail=did_you_know_detail,
+            tips_detail=tips_detail,
             generated_at=datetime.now().isoformat(),
             cache_hit=False,
         )
-        if response.questions:
-            # Today's sources go to the back of the queue for two weeks.
-            self._learn_remember(
-                "quiz", [q.evidence.urn for q in response.questions if q.evidence]
-            )
-            # An empty quiz is not cached: the next request tries again.
-            try:
-                self.simple_question_redis.setex(
-                    cache_key, TTL_DAILY_QUIZ, json.dumps(response.model_dump())
-                )
-            except Exception as e:
-                logger.warning("Daily quiz cache write failed for %s: %s", cache_key, e)
-        return response
 
     def _generate_daily_quiz(
         self,

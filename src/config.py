@@ -460,6 +460,12 @@ class Config:
         self.settings["QA_STREAM_HEARTBEAT_SECONDS"] = int(
             os.getenv("QA_STREAM_HEARTBEAT_SECONDS", "15")
         )
+        # Tips / daily quiz / starter-question generations one caller may
+        # trigger per hour (cache misses only; 0 = unlimited). Over it, the
+        # static fallback is served.
+        self.settings["QA_LEARN_GENERATIONS_PER_HOUR"] = int(
+            os.getenv("QA_LEARN_GENERATIONS_PER_HOUR", "30")
+        )
         # Ceiling on one answer, streamed or not. A run past it ends with an
         # `error` event (stream) or a 504 (POST /qa/ask) and its model calls
         # are cancelled, instead of holding a worker for an answer nobody is
