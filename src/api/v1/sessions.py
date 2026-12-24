@@ -196,8 +196,12 @@ if provided without making them feel uncomfortable by repeating it. Ask them wha
     return chain
 
 
+# Plain `def` handlers: FastAPI runs them in its threadpool. They were
+# `async def` while calling the model (chain.invoke) and Redis synchronously,
+# which froze the event loop, and with it every Q&A stream, for the length of
+# each chat turn.
 @router.post("/start", response_model=SessionStartResponse)
-async def start_session(request: SessionStartRequest):
+def start_session(request: SessionStartRequest):
     """Start a new session with user context and get a greeting."""
     request.user_id = access.bind_user(request.user_id)
     existing = SESSION_STORE.get(request.session_id)
@@ -247,7 +251,7 @@ async def start_session(request: SessionStartRequest):
 
 
 @router.post("/chat", response_model=ChatResponse)
-async def chat(request: ChatRequest):
+def chat(request: ChatRequest):
     """Send a message and get a structured response from the food facts assistant."""
     request.user_id = access.bind_user(request.user_id)
     session_data = SESSION_STORE.get(request.session_id)
@@ -331,7 +335,7 @@ async def chat(request: ChatRequest):
 
 
 @router.get("/users/{user_id}")
-async def get_user_sessions(user_id: str):
+def get_user_sessions(user_id: str):
     """Get all sessions for a specific user."""
     # The path names whose sessions to list: only that user, or an admin.
     access.owns_or_admin(user_id)
@@ -363,7 +367,7 @@ async def get_user_sessions(user_id: str):
 
 
 @router.get("/{session_id}/context")
-async def get_context(session_id: str, user_id: str):
+def get_context(session_id: str, user_id: str):
     """Retrieve user context for a session."""
     user_id = access.bind_user(user_id)
     session_data = SESSION_STORE.get(session_id)
@@ -376,7 +380,7 @@ async def get_context(session_id: str, user_id: str):
 
 
 @router.get("/{session_id}/history")
-async def get_history(session_id: str, user_id: str):
+def get_history(session_id: str, user_id: str):
     """Retrieve conversation history for a session."""
     user_id = access.bind_user(user_id)
     session_data = SESSION_STORE.get(session_id)
@@ -406,7 +410,7 @@ async def get_history(session_id: str, user_id: str):
 
 
 @router.delete("/{session_id}/history")
-async def clear_history(session_id: str, user_id: str):
+def clear_history(session_id: str, user_id: str):
     """Clear conversation history for a session."""
     user_id = access.bind_user(user_id)
     session_data = SESSION_STORE.get(session_id)
@@ -422,7 +426,7 @@ async def clear_history(session_id: str, user_id: str):
 
 
 @router.delete("/{session_id}")
-async def delete_session(session_id: str, user_id: str):
+def delete_session(session_id: str, user_id: str):
     """Delete entire session including context."""
     user_id = access.bind_user(user_id)
     session_data = SESSION_STORE.get(session_id)

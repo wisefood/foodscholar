@@ -65,7 +65,12 @@ async def summarize_search(request: SearchSummaryRequest):
             "Search summary request: query_chars=%d, articles=%d",
             len(request.query), len(request.results),
         )
-        result = await search_summarizer.summarize_search(request)
+        # The summarizer's model and cache calls are synchronous: run them in a
+        # worker thread (with its own event loop for the coroutine wrapper)
+        # instead of on the server's event loop.
+        result = await asyncio.to_thread(
+            lambda: asyncio.run(search_summarizer.summarize_search(request))
+        )
         return result
 
     except Exception as e:

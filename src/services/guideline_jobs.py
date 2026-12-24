@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
+from backend.redis import blocking_client_of
 from config import config
 from models.guidelines import (
     DEFAULT_GUIDELINE_ACTION_TYPE,
@@ -446,7 +447,7 @@ class GuidelineJobService:
         """Pop the next queued job from Redis."""
         item = self._redis_call(
             "redis.blpop(queue)",
-            lambda: self.redis.client.blpop(self.queue_key, timeout=timeout),
+            lambda: blocking_client_of(self.redis).blpop(self.queue_key, timeout=timeout),
         )
         if not item:
             return None

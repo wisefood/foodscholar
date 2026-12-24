@@ -21,6 +21,7 @@ from datetime import datetime, timezone
 from typing import Any, Dict, Iterable, Optional
 
 from services.article_policy import normalize_tier
+from backend.redis import blocking_client_of
 
 logger = logging.getLogger(__name__)
 
@@ -685,7 +686,7 @@ class EnrichmentJobService:
         """Block for the next queued job reference."""
         item = self._redis_call(
             "redis.blpop(queue)",
-            lambda: self.redis.client.blpop(self.QUEUE_KEY, timeout=timeout),
+            lambda: blocking_client_of(self.redis).blpop(self.QUEUE_KEY, timeout=timeout),
         )
         if not item:
             return None

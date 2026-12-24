@@ -45,21 +45,66 @@ class RedisClientSingleton:
 
         redis_host = config.settings["REDIS_HOST"]
         redis_port = config.settings["REDIS_PORT"]
+        connect_timeout = float(config.settings.get("REDIS_CONNECT_TIMEOUT_SECONDS", 2))
+        socket_timeout = float(config.settings.get("REDIS_SOCKET_TIMEOUT_SECONDS", 5))
+        max_connections = int(config.settings.get("REDIS_MAX_CONNECTIONS", 50))
 
-        self._pool = redis.ConnectionPool(
+        # Bounded everywhere: there were no socket timeouts (a half-open
+        # connection hung the calling thread), and a non-blocking pool of 10
+        # raised ConnectionError on any burst. A BlockingConnectionPool makes
+        # a burst wait (up to REDIS_POOL_WAIT_SECONDS) for a free connection.
+        self._pool = redis.BlockingConnectionPool(
+            host=redis_host,
+            port=redis_port,
+            db=5,
+            decode_responses=True,
+            max_connections=max_connections,
+            timeout=float(config.settings.get("REDIS_POOL_WAIT_SECONDS", 5)),
+            socket_connect_timeout=connect_timeout,
+            socket_timeout=socket_timeout,
+        )
+        self._client = redis.Redis(connection_pool=self._pool)
+        # Queue pops (BLPOP) block for up to a worker's poll interval, longer
+        # than the per-command timeout above, so they get their own small pool
+        # whose read timeout covers the longest poll.
+        self._blocking_pool = redis.ConnectionPool(
             host=redis_host,
             port=redis_port,
             db=5,
             decode_responses=True,
             max_connections=10,
+            socket_connect_timeout=connect_timeout,
+            socket_timeout=max(socket_timeout, self._longest_poll_seconds() + 10),
         )
-        self._client = redis.Redis(connection_pool=self._pool)
+        self._blocking_client = redis.Redis(connection_pool=self._blocking_pool)
         logger.info(f"Initialized Redis connection pool at {redis_host}:{redis_port}")
+
+    @staticmethod
+    def _longest_poll_seconds() -> float:
+        keys = (
+            "WORKER_POLL_INTERVAL",
+            "ENRICHMENT_JOB_POLL_INTERVAL",
+            "GUIDELINE_WORKER_POLL_INTERVAL",
+            "GUIDELINE_ENRICHMENT_WORKER_POLL_INTERVAL",
+            "GUIDE_EXPORT_WORKER_POLL_INTERVAL",
+        )
+        values = []
+        for key in keys:
+            try:
+                values.append(float(config.settings.get(key) or 0))
+            except (TypeError, ValueError):
+                continue
+        return max(values or [10.0])
 
     @property
     def client(self) -> "redis_type.Redis":
         """Get Redis client instance."""
         return self._client
+
+    @property
+    def blocking_client(self) -> "redis_type.Redis":
+        """A client for blocking queue pops (BLPOP), with a long read timeout."""
+        return self._blocking_client
 
     def set(self, key: str, value: Any, ex: Optional[int] = None):
         """
@@ -167,6 +212,17 @@ class RedisClientSingleton:
             return False
 
 
+def blocking_client_of(wrapper: Any) -> Any:
+    """The client to run a blocking pop (BLPOP) on.
+
+    The singleton's dedicated blocking client when given the singleton; any
+    other object (a test double) keeps using its ``client``.
+    """
+    if isinstance(wrapper, RedisClientSingleton):
+        return wrapper.blocking_client
+    return wrapper.client
+
+
 # Legacy compatibility
 class RedisClient:
     """Legacy Redis client for backward compatibility."""
@@ -190,6 +246,10 @@ class RedisClient:
             db=2,
             decode_responses=True,
             max_connections=10,
+            socket_connect_timeout=float(
+                config.settings.get("REDIS_CONNECT_TIMEOUT_SECONDS", 2)
+            ),
+            socket_timeout=float(config.settings.get("REDIS_SOCKET_TIMEOUT_SECONDS", 5)),
         )
         logger.info("Initialized Redis connection pool")
         return cls._pool

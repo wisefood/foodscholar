@@ -36,6 +36,27 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/qa", tags=["Question Answering"])
 
 
+# Tips, quiz and starter questions take several model calls per generation.
+# They run on their own small pool, so a burst of them cannot take the worker
+# threads Q&A needs (FS-9).
+_LEARN_EXECUTOR = None
+
+
+async def _run_learn(fn, **kwargs):
+    import concurrent.futures
+    import contextvars
+
+    global _LEARN_EXECUTOR
+    if _LEARN_EXECUTOR is None:
+        _LEARN_EXECUTOR = concurrent.futures.ThreadPoolExecutor(
+            max_workers=max(int(config.settings.get("LEARN_THREADPOOL_WORKERS", 4)), 1),
+            thread_name_prefix="learn",
+        )
+    ctx = contextvars.copy_context()  # the verified identity rides along
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(_LEARN_EXECUTOR, lambda: ctx.run(fn, **kwargs))
+
+
 def _bound(request: QARequest) -> QARequest:
     """The request acting only as the caller the gateway vouched for.
 
@@ -404,9 +425,7 @@ async def get_simple_nutri_questions(
     try:
         # In a worker thread: generation calls a model, and a blocking call
         # here would freeze every other request (Q&A streams included).
-        return await asyncio.to_thread(
-            qa_service.get_simple_nutri_questions, language=language
-        )
+        return await _run_learn(qa_service.get_simple_nutri_questions, language=language)
     except Exception as e:
         logger.error("Error getting starter nutrition questions: %s", e, exc_info=True)
         raise InternalError(
@@ -438,7 +457,7 @@ async def get_tips_of_the_day(
         # In a worker thread: generating the day's tips takes several model
         # calls, and calling it directly froze the whole server meanwhile, so
         # Q&A streams started during it hung until the client gave up.
-        return await asyncio.to_thread(
+        return await _run_learn(
             qa_service.get_tips_of_the_day, member_id=member_id, language=language
         )
     except Exception as e:
@@ -476,7 +495,7 @@ async def get_daily_quiz(
     """
     _, member_id = access.bind_subject(member_id=member_id)
     try:
-        return await asyncio.to_thread(
+        return await _run_learn(
             qa_service.get_daily_quiz,
             member_id=member_id,
             language=language,

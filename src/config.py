@@ -460,6 +460,40 @@ class Config:
         self.settings["QA_STREAM_HEARTBEAT_SECONDS"] = int(
             os.getenv("QA_STREAM_HEARTBEAT_SECONDS", "15")
         )
+        # Every Groq call is bounded (per network read) and retried at most
+        # this often; there was no timeout at all.
+        self.settings["QA_MODEL_TIMEOUT_SECONDS"] = float(
+            os.getenv("QA_MODEL_TIMEOUT_SECONDS", "60")
+        )
+        self.settings["QA_MODEL_MAX_RETRIES"] = int(os.getenv("QA_MODEL_MAX_RETRIES", "2"))
+        # Redis: connect and per-command timeouts, and how many connections
+        # one process may hold (requests wait for a free one rather than
+        # failing when the pool is busy). Blocking queue pops use their own
+        # connections, sized for the workers' poll intervals.
+        self.settings["REDIS_CONNECT_TIMEOUT_SECONDS"] = float(
+            os.getenv("REDIS_CONNECT_TIMEOUT_SECONDS", "2")
+        )
+        self.settings["REDIS_SOCKET_TIMEOUT_SECONDS"] = float(
+            os.getenv("REDIS_SOCKET_TIMEOUT_SECONDS", "5")
+        )
+        self.settings["REDIS_MAX_CONNECTIONS"] = int(os.getenv("REDIS_MAX_CONNECTIONS", "50"))
+        self.settings["REDIS_POOL_WAIT_SECONDS"] = float(
+            os.getenv("REDIS_POOL_WAIT_SECONDS", "5")
+        )
+        # Elasticsearch: per-request timeout and retries (the client used the
+        # library defaults; the tuning was commented out).
+        self.settings["ES_REQUEST_TIMEOUT_SECONDS"] = float(
+            os.getenv("ES_REQUEST_TIMEOUT_SECONDS", "10")
+        )
+        # Threads for blocking work run from request handlers
+        # (asyncio.to_thread). The interpreter default is cpu+4 (at most 32),
+        # which a handful of slow upstream calls could exhaust. Tips, quiz and
+        # starter-question generation get their own small pool so a burst of
+        # them cannot take the threads Q&A needs.
+        self.settings["API_THREADPOOL_WORKERS"] = int(os.getenv("API_THREADPOOL_WORKERS", "64"))
+        self.settings["LEARN_THREADPOOL_WORKERS"] = int(
+            os.getenv("LEARN_THREADPOOL_WORKERS", "4")
+        )
         # Tips / daily quiz / starter-question generations one caller may
         # trigger per hour (cache misses only; 0 = unlimited). Over it, the
         # static fallback is served.

@@ -1,6 +1,10 @@
 """FoodScholar API - Main Application."""
 
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
+
 from fastapi import Depends, FastAPI
+from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 import os
 import logging
@@ -45,6 +49,10 @@ from config import config
 
 # Initialize logger
 logger = logging.getLogger(__name__)
+
+# Set when startup has finished (database reachable, workers started); read by
+# the readiness probe.
+_STARTUP = {"done": False}
 logsys.configure()
 # Every log line carries the gateway's correlation id for the request that
 # caused it, so one user action can be followed across services.
@@ -60,6 +68,15 @@ async def lifespan(app: FastAPI):
     """Handle startup and shutdown events."""
     # Startup
     identity.log_startup_mode()
+    # A larger pool for asyncio.to_thread (blocking ES, Redis, embedder and
+    # platform calls on the request path). The default, cpu+4, is a handful of
+    # threads that a few slow upstream calls could pin.
+    asyncio.get_running_loop().set_default_executor(
+        ThreadPoolExecutor(
+            max_workers=max(int(config.settings.get("API_THREADPOOL_WORKERS", 64)), 4),
+            thread_name_prefix="api",
+        )
+    )
     init_db()
 
     # Open the knowledge graph stores, if this deployment serves the graph.
@@ -126,7 +143,9 @@ async def lifespan(app: FastAPI):
         target=_seed_prompts, name="langfuse-prompt-sync", daemon=True
     ).start()
 
+    _STARTUP["done"] = True
     yield
+    _STARTUP["done"] = False
 
     # Shutdown
     if config.settings["ENABLE_BACKGROUND_WORKER"]:
@@ -275,9 +294,58 @@ async def root():
     }
 
 
+@app.get("/health/live")
+async def health_live():
+    """Liveness probe: the process and its event loop answer. No I/O.
+
+    Point the liveness probe here, not at /health: a slow dependency must not
+    get the pod restarted, only a wedged process.
+    """
+    return {"status": "alive"}
+
+
+async def _check(name: str, fn, timeout: float = 2.0) -> dict:
+    try:
+        await asyncio.wait_for(asyncio.to_thread(fn), timeout=timeout)
+        return {"ok": True}
+    except Exception as exc:  # reported, never raised
+        return {"ok": False, "error": exc.__class__.__name__}
+
+
+def _redis_ping() -> None:
+    from backend.redis import RedisClientSingleton
+
+    RedisClientSingleton().client.ping()
+
+
+def _postgres_ping() -> None:
+    from backend.postgres import POSTGRES_SYNC_ENGINE
+
+    with POSTGRES_SYNC_ENGINE().connect() as conn:
+        conn.execute(text("SELECT 1"))
+
+
+@app.get("/health/ready")
+async def health_ready():
+    """Readiness probe: startup finished; dependency checks reported.
+
+    503 until startup has completed. Redis and Postgres are checked with a
+    2-second bound each and reported, but they do not fail readiness: the
+    service still answers questions without either (thread memory and
+    persistence degrade), and taking the only replica out of the Service
+    would turn a degraded answer into no answer.
+    """
+    checks = {
+        "redis": await _check("redis", _redis_ping),
+        "postgres": await _check("postgres", _postgres_ping),
+    }
+    body = {"status": "ready" if _STARTUP["done"] else "starting", "checks": checks}
+    return JSONResponse(body, status_code=200 if _STARTUP["done"] else 503)
+
+
 @app.get("/health")
 async def health_check():
-    """Health check endpoint."""
+    """Health check endpoint (informational; probes use /health/live and /health/ready)."""
     health_data = {
         "status": "healthy",
         "service": "FoodScholar",
@@ -288,7 +356,14 @@ async def health_check():
 
     if config.settings["KG_ENABLED"]:
         from services import kg_projector
-        health_data["knowledge_graph"] = kg_projector.status()
+
+        # An Elasticsearch call: off the event loop and bounded.
+        try:
+            health_data["knowledge_graph"] = await asyncio.wait_for(
+                asyncio.to_thread(kg_projector.status), timeout=5
+            )
+        except Exception as exc:
+            health_data["knowledge_graph"] = {"error": exc.__class__.__name__}
 
     # Add worker status if enabled
     if config.settings["ENABLE_BACKGROUND_WORKER"]:
