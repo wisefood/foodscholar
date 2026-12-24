@@ -19,7 +19,7 @@ from contextlib import asynccontextmanager
 from sqlalchemy import text
 
 from routers.generic import install_error_handler
-from api.v1 import search, sessions, enrich, qa, guidelines, integrator, graph
+from api.v1 import search, sessions, enrich, qa, guidelines, integrator, graph, privacy
 from backend.db_init import init_db
 from workers.enrichment_worker import (
     start_background_worker,
@@ -250,6 +250,7 @@ app.include_router(qa.router, prefix="/api/v1")
 app.include_router(guidelines.router, prefix="/api/v1")
 app.include_router(integrator.router, prefix="/api/v1")
 app.include_router(graph.router, prefix="/api/v1")
+app.include_router(privacy.router, prefix="/api/v1")
 
 
 @app.get("/")
