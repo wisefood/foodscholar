@@ -1,5 +1,8 @@
 name: Build foodscholar image
 
+# Only main publishes, and only main may tag `latest` (production pulls it).
+# A side-branch workflow that also pushed `latest` was removed; publish a
+# branch build as sha-<commit> by hand if it is ever needed, never as latest.
 on:
   pull_request:
   push:

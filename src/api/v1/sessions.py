@@ -28,6 +28,9 @@ from models.session import (
     FoodFactsResponse,
 )
 from services.session_store import SESSION_STORE
+from services import health_safety
+import access
+from exceptions import InternalError
 
 logger = logging.getLogger(__name__)
 
@@ -49,7 +52,12 @@ def _new_session_doc(user_id: str, user_context: str = "") -> dict:
 
 
 def _require_owner(session_data: dict, user_id: Optional[str], session_id: str) -> None:
-    """Reject any access where the caller's user_id does not match the owner."""
+    """Reject any access where the caller's user_id does not match the owner.
+
+    With identity assertions on, ``user_id`` is the asserted subject (callers
+    pass it through ``access.bind_user`` first), so naming another user in the
+    body or query no longer opens their session.
+    """
     if not user_id or session_data.get("user_id") != user_id:
         raise HTTPException(
             status_code=403,
@@ -160,8 +168,11 @@ SCHEMA GUARDRAILS:
 - If unsure about a claim, lower confidence; do not invent sources.
 
 Be honest about your confidence level. If you're not certain, mark confidence as 'medium' or 'low'.
-For references, cite general knowledge sources like 'USDA Nutritional Database', 'culinary science',
-'food chemistry research', etc.{context_section}
+References describe the KIND of knowledge an answer rests on, honestly labelled: use source_type
+"culinary knowledge" or "nutritional database" with a plain description such as "general
+nutrition knowledge" or "standard food composition values". Never name a specific study, author,
+database entry, guideline document or URL you have not been given: you have no sources in this
+chat, and an invented reference misleads.{context_section}
 
 GREETING: If this is the first message from the user, greet them warmly and acknowledge their context
 if provided without making them feel uncomfortable by repeating it. Ask them what food-related questions they have."""
@@ -185,9 +196,14 @@ if provided without making them feel uncomfortable by repeating it. Ask them wha
     return chain
 
 
+# Plain `def` handlers: FastAPI runs them in its threadpool. They were
+# `async def` while calling the model (chain.invoke) and Redis synchronously,
+# which froze the event loop, and with it every Q&A stream, for the length of
+# each chat turn.
 @router.post("/start", response_model=SessionStartResponse)
-async def start_session(request: SessionStartRequest):
+def start_session(request: SessionStartRequest):
     """Start a new session with user context and get a greeting."""
+    request.user_id = access.bind_user(request.user_id)
     existing = SESSION_STORE.get(request.session_id)
     if existing is not None and existing.get("user_id") != request.user_id:
         raise HTTPException(
@@ -225,13 +241,19 @@ async def start_session(request: SessionStartRequest):
         )
 
     except Exception as e:
-        logger.error(f"Error starting session: {str(e)}")
-        raise HTTPException(status_code=500, detail=f"Error: {str(e)}")
+        # The exception text (provider org, limits, model names, hosts) stays
+        # in the log; the caller gets a generic message.
+        logger.error("Error starting session: %s", e, exc_info=True)
+        raise InternalError(
+            detail="Error starting the session. Please try again.",
+            extra={"cause": e.__class__.__name__},
+        )
 
 
 @router.post("/chat", response_model=ChatResponse)
-async def chat(request: ChatRequest):
+def chat(request: ChatRequest):
     """Send a message and get a structured response from the food facts assistant."""
+    request.user_id = access.bind_user(request.user_id)
     session_data = SESSION_STORE.get(request.session_id)
 
     if session_data is None:
@@ -251,17 +273,32 @@ async def chat(request: ChatRequest):
     first_message = _is_first_user_message(session_data["messages"])
     session_title = None
 
+    # The same deterministic safety layer as Q&A (FS-8): a refused question
+    # never reaches the model; a high-risk one gets a fixed caveat.
+    safety = health_safety.assess(request.message)
+    language = health_safety.guess_language(request.message)
+
     try:
-        chain = create_structured_chain(session_data, request.max_history)
-        response = chain.invoke(
-            {"input": request.message},
-            config=build_trace_config(
-                run_name="session-chat",
-                session_id=request.session_id,
-                user_id=request.user_id,
-                tags=["session-chat"],
-            ),
-        )
+        if safety.refusal:
+            response = FoodFactsResponse(
+                answer=health_safety.refusal_text(safety.refusal, language),
+                facts=[],
+                references=[],
+            )
+        else:
+            chain = create_structured_chain(session_data, request.max_history)
+            response = chain.invoke(
+                {"input": request.message},
+                config=build_trace_config(
+                    run_name="session-chat",
+                    session_id=request.session_id,
+                    user_id=request.user_id,
+                    tags=["session-chat"],
+                ),
+            )
+            response.answer = health_safety.with_caveat(
+                response.answer, health_safety.caveat_text(safety, language)
+            )
 
         session_data["messages"].append({"type": "human", "content": request.message})
         session_data["messages"].append(
@@ -290,13 +327,18 @@ async def chat(request: ChatRequest):
     except HTTPException:
         raise
     except Exception as e:
-        logger.error(f"Error processing chat message: {str(e)}")
-        raise HTTPException(status_code=500, detail=f"Error: {str(e)}")
+        logger.error("Error processing chat message: %s", e, exc_info=True)
+        raise InternalError(
+            detail="Error answering the message. Please try again.",
+            extra={"cause": e.__class__.__name__},
+        )
 
 
 @router.get("/users/{user_id}")
-async def get_user_sessions(user_id: str):
+def get_user_sessions(user_id: str):
     """Get all sessions for a specific user."""
+    # The path names whose sessions to list: only that user, or an admin.
+    access.owns_or_admin(user_id)
     sessions = []
     for session_id in SESSION_STORE.list_user_sessions(user_id):
         session_data = SESSION_STORE.get(session_id)
@@ -325,8 +367,9 @@ async def get_user_sessions(user_id: str):
 
 
 @router.get("/{session_id}/context")
-async def get_context(session_id: str, user_id: str):
+def get_context(session_id: str, user_id: str):
     """Retrieve user context for a session."""
+    user_id = access.bind_user(user_id)
     session_data = SESSION_STORE.get(session_id)
     if session_data is None:
         raise HTTPException(status_code=404, detail="Session context not found")
@@ -337,8 +380,9 @@ async def get_context(session_id: str, user_id: str):
 
 
 @router.get("/{session_id}/history")
-async def get_history(session_id: str, user_id: str):
+def get_history(session_id: str, user_id: str):
     """Retrieve conversation history for a session."""
+    user_id = access.bind_user(user_id)
     session_data = SESSION_STORE.get(session_id)
     if session_data is None:
         raise HTTPException(status_code=404, detail="Session not found")
@@ -366,8 +410,9 @@ async def get_history(session_id: str, user_id: str):
 
 
 @router.delete("/{session_id}/history")
-async def clear_history(session_id: str, user_id: str):
+def clear_history(session_id: str, user_id: str):
     """Clear conversation history for a session."""
+    user_id = access.bind_user(user_id)
     session_data = SESSION_STORE.get(session_id)
     if session_data is None:
         raise HTTPException(status_code=404, detail="Session not found")
@@ -381,8 +426,9 @@ async def clear_history(session_id: str, user_id: str):
 
 
 @router.delete("/{session_id}")
-async def delete_session(session_id: str, user_id: str):
+def delete_session(session_id: str, user_id: str):
     """Delete entire session including context."""
+    user_id = access.bind_user(user_id)
     session_data = SESSION_STORE.get(session_id)
     if session_data is None:
         raise HTTPException(status_code=404, detail="Session not found")

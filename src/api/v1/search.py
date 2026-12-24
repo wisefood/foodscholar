@@ -1,10 +1,13 @@
 """Search summary API endpoints."""
+import asyncio
 import logging
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, Query
 from typing import Optional
 from models.search import SearchSummaryRequest, SearchSummaryResponse
 from services.search_summarizer import SearchSummarizer
-import os
+from config import config
+from exceptions import InternalError, InvalidError
+import access
 
 logger = logging.getLogger(__name__)
 
@@ -12,7 +15,7 @@ router = APIRouter(prefix="/search", tags=["Search"])
 
 # Initialize search summarizer
 search_summarizer = SearchSummarizer(
-    cache_enabled=os.getenv("CACHE_ENABLED", "true").lower() == "true"
+    cache_enabled=bool(config.settings["CACHE_ENABLED"])
 )
 
 
@@ -56,16 +59,27 @@ async def summarize_search(request: SearchSummaryRequest):
     - Follow-up question suggestions
     - Metadata about the synthesis
     """
+    request.user_id = access.bind_user(request.user_id)
     try:
-        logger.info(f"Search summary request: {request.query} ({len(request.results)} articles)")
-        result = await search_summarizer.summarize_search(request)
+        logger.info(
+            "Search summary request: query_chars=%d, articles=%d",
+            len(request.query), len(request.results),
+        )
+        # The summarizer's model and cache calls are synchronous: run them in a
+        # worker thread (with its own event loop for the coroutine wrapper)
+        # instead of on the server's event loop.
+        result = await asyncio.to_thread(
+            lambda: asyncio.run(search_summarizer.summarize_search(request))
+        )
         return result
 
     except Exception as e:
-        logger.error(f"Error in summarize_search: {e}", exc_info=True)
-        raise HTTPException(
-            status_code=500,
-            detail=f"Error generating search summary: {str(e)}",
+        # The exception text stays in the log: provider errors name orgs,
+        # limits, models and hosts, none of which is the caller's business.
+        logger.error("Error in summarize_search: %s", e, exc_info=True)
+        raise InternalError(
+            detail="Error generating search summary. Please try again.",
+            extra={"cause": e.__class__.__name__},
         )
 
 
@@ -90,8 +104,18 @@ async def clear_search_cache(
     **Returns:**
     Number of cache entries cleared
     """
+    from utilities.cache import is_safe_cache_pattern
+
+    if not is_safe_cache_pattern(pattern, "search_summary:"):
+        raise InvalidError(
+            detail="pattern must be 'search_summary:*' or 'search_summary:<hash>'"
+        )
     try:
-        cleared = search_summarizer.clear_cache(pattern=pattern)
+        cleared = await asyncio.to_thread(
+            search_summarizer.cache_manager.clear_pattern,
+            pattern,
+            prefix="search_summary:",
+        )
         return {
             "message": f"Cache cleared successfully",
             "pattern": pattern,
@@ -99,10 +123,9 @@ async def clear_search_cache(
         }
 
     except Exception as e:
-        logger.error(f"Error clearing cache: {e}", exc_info=True)
-        raise HTTPException(
-            status_code=500,
-            detail=f"Error clearing cache: {str(e)}",
+        logger.error("Error clearing cache: %s", e, exc_info=True)
+        raise InternalError(
+            detail="Error clearing cache.", extra={"cause": e.__class__.__name__}
         )
 
 
@@ -116,5 +139,5 @@ async def search_health_check():
     return {
         "status": "healthy",
         "service": "search_summarizer",
-        "cache_enabled": os.getenv("CACHE_ENABLED", "true").lower() == "true",
+        "cache_enabled": bool(config.settings["CACHE_ENABLED"]),
     }

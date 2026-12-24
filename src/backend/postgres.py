@@ -111,7 +111,10 @@ class PostgresConnectionSingleton:
 
         cls._async_engine = create_async_engine(
             database_url,
-            echo=config.settings.get("DEBUG", False),
+            # Never DEBUG: statements carry questions and identities. Even
+            # with SQL_ECHO on, parameters stay out of logs and error text.
+            echo=bool(config.settings.get("SQL_ECHO", False)),
+            hide_parameters=True,
             pool_pre_ping=True,
             pool_size=pool_size,
             max_overflow=max_overflow,
@@ -126,7 +129,10 @@ class PostgresConnectionSingleton:
 
         cls._sync_engine = create_engine(
             database_url,
-            echo=config.settings.get("DEBUG", False),
+            # Never DEBUG: statements carry questions and identities. Even
+            # with SQL_ECHO on, parameters stay out of logs and error text.
+            echo=bool(config.settings.get("SQL_ECHO", False)),
+            hide_parameters=True,
             pool_pre_ping=True,
             pool_size=pool_size,
             max_overflow=max_overflow,

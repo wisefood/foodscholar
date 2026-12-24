@@ -48,12 +48,18 @@ class ElasticsearchClientSingleton:
                     "elasticsearch is required to use ElasticsearchClientSingleton. "
                     "Install it (and its dependencies) to enable search features."
                 ) from _ELASTICSEARCH_IMPORT_ERROR
+            from config import config
+
             self._client = Elasticsearch(
                 hosts=ELASTIC_HOST,
-                # Optional tuning:
-                # request_timeout=10,
-                # max_retries=3,
-                # retry_on_timeout=True,
+                # Explicit bounds on every request; a call that needs longer
+                # (bulk reindex, enrichment scans) passes its own
+                # request_timeout.
+                request_timeout=float(
+                    config.settings.get("ES_REQUEST_TIMEOUT_SECONDS", 10)
+                ),
+                max_retries=2,
+                retry_on_timeout=True,
             )
         return self._client
 

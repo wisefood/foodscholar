@@ -48,7 +48,28 @@ class Config:
         """Read environment variables and store them in settings."""
         self.settings["HOST"] = os.getenv("HOST", "0.0.0.0")
         self.settings["PORT"] = int(os.getenv("PORT", 8000))
-        self.settings["DEBUG"] = os.getenv("DEBUG", "true").lower() == "true"
+        # Off unless asked for. It used to default to true, and production
+        # never set it: FastAPI then answered unhandled errors with a traceback
+        # page instead of the error handler, and every SQL statement was logged
+        # with its parameters (questions, user and member ids, answers).
+        self.settings["DEBUG"] = os.getenv("DEBUG", "false").lower() == "true"
+        # SQL statement logging, deliberately separate from DEBUG so turning
+        # on debug output never also starts writing personal data to the logs.
+        # Parameters are hidden even when it is on (hide_parameters=True).
+        self.settings["SQL_ECHO"] = os.getenv("SQL_ECHO", "false").lower() == "true"
+        # The gateway's signed identity (see identity.py). Set the same value
+        # here and on the gateway to make identity and roles come only from
+        # the X-WiseFood-Identity header; unset keeps today's trust-the-body
+        # behaviour, with a warning at startup.
+        self.settings["FOODSCHOLAR_ASSERTION_SECRET"] = os.getenv(
+            "FOODSCHOLAR_ASSERTION_SECRET", ""
+        ).strip()
+        # Browsers never call FoodScholar directly (the UI goes through the
+        # gateway), so cross-origin access is off unless origins are listed.
+        # It used to be "*" with credentials.
+        self.settings["CORS_ALLOW_ORIGINS"] = _csv_list(
+            os.getenv("CORS_ALLOW_ORIGINS", "")
+        )
         # Baked in at image build (Dockerfile ARG, set by CI); the image ships
         # without .git, so this is the only way a running service knows it.
         self.settings["GIT_COMMIT"] = os.getenv("GIT_COMMIT", "unknown")
@@ -439,6 +460,54 @@ class Config:
         self.settings["QA_STREAM_HEARTBEAT_SECONDS"] = int(
             os.getenv("QA_STREAM_HEARTBEAT_SECONDS", "15")
         )
+        # Every Groq call is bounded (per network read) and retried at most
+        # this often; there was no timeout at all.
+        self.settings["QA_MODEL_TIMEOUT_SECONDS"] = float(
+            os.getenv("QA_MODEL_TIMEOUT_SECONDS", "60")
+        )
+        self.settings["QA_MODEL_MAX_RETRIES"] = int(os.getenv("QA_MODEL_MAX_RETRIES", "2"))
+        # Redis: connect and per-command timeouts, and how many connections
+        # one process may hold (requests wait for a free one rather than
+        # failing when the pool is busy). Blocking queue pops use their own
+        # connections, sized for the workers' poll intervals.
+        self.settings["REDIS_CONNECT_TIMEOUT_SECONDS"] = float(
+            os.getenv("REDIS_CONNECT_TIMEOUT_SECONDS", "2")
+        )
+        self.settings["REDIS_SOCKET_TIMEOUT_SECONDS"] = float(
+            os.getenv("REDIS_SOCKET_TIMEOUT_SECONDS", "5")
+        )
+        self.settings["REDIS_MAX_CONNECTIONS"] = int(os.getenv("REDIS_MAX_CONNECTIONS", "50"))
+        self.settings["REDIS_POOL_WAIT_SECONDS"] = float(
+            os.getenv("REDIS_POOL_WAIT_SECONDS", "5")
+        )
+        # Elasticsearch: per-request timeout and retries (the client used the
+        # library defaults; the tuning was commented out).
+        self.settings["ES_REQUEST_TIMEOUT_SECONDS"] = float(
+            os.getenv("ES_REQUEST_TIMEOUT_SECONDS", "10")
+        )
+        # Threads for blocking work run from request handlers
+        # (asyncio.to_thread). The interpreter default is cpu+4 (at most 32),
+        # which a handful of slow upstream calls could exhaust. Tips, quiz and
+        # starter-question generation get their own small pool so a burst of
+        # them cannot take the threads Q&A needs.
+        self.settings["API_THREADPOOL_WORKERS"] = int(os.getenv("API_THREADPOOL_WORKERS", "64"))
+        self.settings["LEARN_THREADPOOL_WORKERS"] = int(
+            os.getenv("LEARN_THREADPOOL_WORKERS", "4")
+        )
+        # Tips / daily quiz / starter-question generations one caller may
+        # trigger per hour (cache misses only; 0 = unlimited). Over it, the
+        # static fallback is served.
+        self.settings["QA_LEARN_GENERATIONS_PER_HOUR"] = int(
+            os.getenv("QA_LEARN_GENERATIONS_PER_HOUR", "30")
+        )
+        # Ceiling on one answer, streamed or not. A run past it ends with an
+        # `error` event (stream) or a 504 (POST /qa/ask) and its model calls
+        # are cancelled, instead of holding a worker for an answer nobody is
+        # waiting for any more. Generous: a repair round on a slow reasoning
+        # model legitimately takes a minute or two.
+        self.settings["QA_ANSWER_DEADLINE_SECONDS"] = float(
+            os.getenv("QA_ANSWER_DEADLINE_SECONDS", "240")
+        )
 
         # Component switches. Production keeps every component on; they exist
         # so an ablation study can turn one off (see docs/qa-ablation.md).
@@ -543,6 +612,19 @@ class Config:
         self.settings["KG_NEO4J_PASSWORD"] = os.getenv(
             "KG_NEO4J_PASSWORD", _auth_password
         )
+        # The FoodScholar graph's database, named on every session. The Neo4j
+        # server is shared with RecipeWrangler (its graph lives in another
+        # database); without a name a session lands in the server's or the
+        # user's default database, whichever that is today.
+        self.settings["KG_NEO4J_DATABASE"] = os.getenv(
+            "KG_NEO4J_DATABASE", os.getenv("NEO4J_DATABASE", "neo4j")
+        )
+        # Sessions are opened read-only: nothing in this service writes the
+        # graph (it is built offline). Set "write" only for a process that
+        # really runs the graph builder.
+        self.settings["KG_NEO4J_ACCESS_MODE"] = (
+            os.getenv("KG_NEO4J_ACCESS_MODE", "read").strip().lower()
+        )
 
         # The browse index. Reads go through the alias; the projector writes
         # <alias>_<graph_version> and repoints it, so a reader never sees a
@@ -579,6 +661,8 @@ class Config:
         self.settings["KG_STREAM_MAX_NODES"] = int(
             os.getenv("KG_STREAM_MAX_NODES", "20000")
         )
+        # Deepest level a filter may ask for (deeper requests are clamped).
+        self.settings["KG_MAX_DEPTH"] = int(os.getenv("KG_MAX_DEPTH", "10"))
         # Default level of detail for a stream that asked for no depth.
         self.settings["KG_STREAM_DEFAULT_DEPTH"] = int(
             os.getenv("KG_STREAM_DEFAULT_DEPTH", "2")

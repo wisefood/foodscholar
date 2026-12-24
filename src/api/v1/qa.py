@@ -1,7 +1,6 @@
 """Q&A API endpoints for non-contextual question answering."""
 import asyncio
 import logging
-import os
 from fastapi import APIRouter, Query
 from fastapi.responses import StreamingResponse
 from typing import Optional
@@ -29,15 +28,50 @@ from models.qa import (
 from services.qa_service import QAService
 from services.qa_review_service import QA_REVIEW_SERVICE
 from services.memory_service import MEMORY_SERVICE
-from exceptions import InvalidError, InternalError, NotFoundError
+import access
+from exceptions import GatewayTimeoutError, InvalidError, InternalError, NotFoundError
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/qa", tags=["Question Answering"])
 
-qa_service = QAService(
-    cache_enabled=os.getenv("CACHE_ENABLED", "true").lower() == "true"
-)
+
+# Tips, quiz and starter questions take several model calls per generation.
+# They run on their own small pool, so a burst of them cannot take the worker
+# threads Q&A needs (FS-9).
+_LEARN_EXECUTOR = None
+
+
+async def _run_learn(fn, **kwargs):
+    import concurrent.futures
+    import contextvars
+
+    global _LEARN_EXECUTOR
+    if _LEARN_EXECUTOR is None:
+        _LEARN_EXECUTOR = concurrent.futures.ThreadPoolExecutor(
+            max_workers=max(int(config.settings.get("LEARN_THREADPOOL_WORKERS", 4)), 1),
+            thread_name_prefix="learn",
+        )
+    ctx = contextvars.copy_context()  # the verified identity rides along
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(_LEARN_EXECUTOR, lambda: ctx.run(fn, **kwargs))
+
+
+def _bound(request: QARequest) -> QARequest:
+    """The request acting only as the caller the gateway vouched for.
+
+    A no-op until identity assertions are on; then user_id and member_id come
+    from the assertion, and a body naming someone else is refused (403).
+    """
+    user_id, member_id = access.bind_subject(request.user_id, request.member_id)
+    if (user_id, member_id) == (request.user_id, request.member_id):
+        return request
+    return request.model_copy(update={"user_id": user_id, "member_id": member_id})
+
+# One switch, read in one place (config.py, default off). This used to read
+# the environment itself with a default of "true", so the code default and the
+# config default disagreed.
+qa_service = QAService(cache_enabled=bool(config.settings["CACHE_ENABLED"]))
 
 
 @router.post("/ask", response_model=QAResponse)
@@ -77,12 +111,25 @@ async def ask_question(request: QARequest):
     }
     ```
     """
+    request = _bound(request)
     try:
+        # Never the question text: it is health information, and this line is
+        # joined to an identity by its request id.
         logger.info(
-            "QA request: mode=%s, question='%s...'",
-            request.mode, request.question[:80],
+            "QA request: mode=%s, question_chars=%d",
+            request.mode, len(request.question),
         )
-        result = await qa_service.answer_question(request)
+        deadline = float(config.settings.get("QA_ANSWER_DEADLINE_SECONDS", 240) or 0)
+        try:
+            result = await asyncio.wait_for(
+                qa_service.answer_question(request), timeout=deadline or None
+            )
+        except asyncio.TimeoutError:
+            logger.error("qa.answer_deadline", extra={"deadline_seconds": deadline})
+            raise GatewayTimeoutError(
+                detail="The answer took too long. Please try again.",
+                extra={"cause": "Timeout"},
+            ) from None
 
         # Consent nudges: durable preferences phrased inside the question
         # ("I love lentils — enough protein?") become suggestions the user
@@ -106,7 +153,7 @@ async def ask_question(request: QARequest):
                 logger.warning("Memory suggestion skipped: %s", e)
 
         return result
-    except InvalidError:
+    except (InvalidError, GatewayTimeoutError):
         raise
     except Exception as e:
         logger.error("Error in ask_question: %s", e, exc_info=True)
@@ -137,12 +184,12 @@ async def ask_question_stream(request: QARequest):
     Every event's data carries `request_id` and a monotonic `seq`. Comment
     frames (`: keep-alive`) are sent during quiet stretches.
     """
-    from services.qa_pipeline.events import SSE_HEARTBEAT_FRAME, sse_format
-    from services.qa_pipeline.events import PipelineEvent
+    from services.qa_pipeline.streaming import sse_frames
 
+    request = _bound(request)
     logger.info(
-        "QA stream request: mode=%s, question='%s...'",
-        request.mode, request.question[:80],
+        "QA stream request: mode=%s, question_chars=%d",
+        request.mode, len(request.question),
     )
 
     # Validate before the stream starts so a bad request is still a 400,
@@ -152,39 +199,21 @@ async def ask_question_stream(request: QARequest):
     heartbeat_seconds = int(
         config.settings.get("QA_STREAM_HEARTBEAT_SECONDS", 15)
     )
+    deadline_seconds = float(
+        config.settings.get("QA_ANSWER_DEADLINE_SECONDS", 240) or 0
+    ) or None
 
-    async def event_frames():
-        events = qa_service.run_pipeline(request).__aiter__()
-        try:
-            while True:
-                try:
-                    event = await asyncio.wait_for(
-                        events.__anext__(), timeout=heartbeat_seconds
-                    )
-                except asyncio.TimeoutError:
-                    yield SSE_HEARTBEAT_FRAME
-                    continue
-                except StopAsyncIteration:
-                    break
-                yield sse_format(event)
-                if event.is_terminal:
-                    break
-        except Exception as e:
-            # Streaming already returned 200; failures become an event.
-            logger.error("Error in ask_question_stream: %s", e, exc_info=True)
-            yield sse_format(
-                PipelineEvent(
-                    name="error",
-                    data={
-                        "title": "Error generating answer",
-                        "detail": "Error generating answer. Please try again.",
-                        "cause": e.__class__.__name__,
-                    },
-                )
-            )
-
+    # The pipeline runs as its own task feeding a queue; only the read of the
+    # queue is timed, so a quiet stretch sends a keep-alive and never cancels
+    # the pipeline (see services/qa_pipeline/streaming.py). The stream always
+    # ends with done / clarification / error, and a client that goes away
+    # cancels the pipeline and the model calls it was waiting on.
     return StreamingResponse(
-        event_frames(),
+        sse_frames(
+            lambda: qa_service.run_pipeline(request),
+            heartbeat_seconds=heartbeat_seconds,
+            deadline_seconds=deadline_seconds,
+        ),
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",
@@ -203,14 +232,16 @@ async def decide_memory(request: MemoryDecisionRequest):
     ``source: "foodscholar"`` provenance; a decline is recorded in
     ``memory_optouts`` so neither FoodScholar nor FoodChat re-asks.
     """
+    member_id = access.require_member(request.member_id)
     try:
         applied = await asyncio.to_thread(
             MEMORY_SERVICE.decide,
-            request.member_id,
+            member_id,
             request.suggestion.kind,
             request.suggestion.value,
             request.decision,
-            request.suggestion.source_text or "",
+            # Stored with the memory as its provenance: bounded.
+            (request.suggestion.source_text or "")[:500],
         )
         return MemoryDecisionResponse(applied=applied, decision=request.decision)
     except ValueError as e:
@@ -342,6 +373,9 @@ async def submit_feedback(request: QAFeedbackRequest):
     }
     ```
     """
+    user_id, member_id = access.bind_subject(request.user_id, request.member_id)
+    if (user_id, member_id) != (request.user_id, request.member_id):
+        request = request.model_copy(update={"user_id": user_id, "member_id": member_id})
     try:
         result = await qa_service.submit_feedback(request)
         return result
@@ -391,9 +425,7 @@ async def get_simple_nutri_questions(
     try:
         # In a worker thread: generation calls a model, and a blocking call
         # here would freeze every other request (Q&A streams included).
-        return await asyncio.to_thread(
-            qa_service.get_simple_nutri_questions, language=language
-        )
+        return await _run_learn(qa_service.get_simple_nutri_questions, language=language)
     except Exception as e:
         logger.error("Error getting starter nutrition questions: %s", e, exc_info=True)
         raise InternalError(
@@ -418,11 +450,14 @@ async def get_tips_of_the_day(
     ),
 ):
     """Get 2 did_you_know facts and 2 tips, cached for 30 minutes."""
+    # Personalisation reads the member's profile with FoodScholar's service
+    # account, so the member must be the one the gateway vouched for.
+    _, member_id = access.bind_subject(member_id=member_id)
     try:
         # In a worker thread: generating the day's tips takes several model
         # calls, and calling it directly froze the whole server meanwhile, so
         # Q&A streams started during it hung until the client gave up.
-        return await asyncio.to_thread(
+        return await _run_learn(
             qa_service.get_tips_of_the_day, member_id=member_id, language=language
         )
     except Exception as e:
@@ -458,8 +493,9 @@ async def get_daily_quiz(
     shape as the tips). Returns an empty list, not an error, when no valid
     question could be generated.
     """
+    _, member_id = access.bind_subject(member_id=member_id)
     try:
-        return await asyncio.to_thread(
+        return await _run_learn(
             qa_service.get_daily_quiz,
             member_id=member_id,
             language=language,
@@ -480,9 +516,20 @@ async def clear_qa_cache(
         description="Cache key pattern to clear",
     )
 ):
-    """Clear cached Q&A responses."""
+    """Clear cached Q&A responses.
+
+    Only Q&A answer keys: the pattern must be ``qa:*`` or ``qa:<hash>``. It used
+    to be any Redis pattern, run through KEYS, on a Redis that also holds
+    sessions and job queues.
+    """
+    from utilities.cache import is_safe_cache_pattern
+
+    if not is_safe_cache_pattern(pattern, "qa:"):
+        raise InvalidError(detail="pattern must be 'qa:*' or 'qa:<hash>'")
     try:
-        cleared = qa_service.cache_manager.clear_pattern(pattern)
+        cleared = await asyncio.to_thread(
+            qa_service.cache_manager.clear_pattern, pattern, prefix="qa:"
+        )
         return {
             "message": "Cache cleared successfully",
             "pattern": pattern,

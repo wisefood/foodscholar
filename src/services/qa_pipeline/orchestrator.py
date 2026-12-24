@@ -31,6 +31,7 @@ from models.qa import (
     ResearchNote,
     SubQuestionFilters,
 )
+from services import health_safety
 from services.qa_pipeline import ablation
 from services.qa_pipeline import progress as research_progress
 from services.qa_pipeline import ranking, relevance, retrieval
@@ -237,6 +238,10 @@ async def run_pipeline(
     started = time.monotonic()
 
     service._validate_request(request)
+    # A thread id this asker may use: the one sent, if this service issued it
+    # to them; otherwise a fresh one, and nothing of the other thread is read
+    # or written. From here on request.qa_thread_id is always set.
+    request = await asyncio.to_thread(service.bind_thread, request)
     effective_model = service._resolve_model(request)
     effective_retriever = service._resolve_retriever(request)
     effective_rag = effective_retriever != "no_rag"
@@ -270,6 +275,12 @@ async def run_pipeline(
     prior_notes = await asyncio.to_thread(
         _load_prior_notes, service, request.qa_thread_id if memory_on else None
     )
+    # A follow-up is answered in the light of its thread, so neither its
+    # question nor its answer means the same thing for anyone else: such a
+    # request never reads or writes the shared answer cache.
+    carries_prior_conversation = bool(
+        conversation_summary or conversation_state["turns"] or prior_notes
+    )
 
     # A pending clarification the client did not answer is re-served verbatim.
     if thread_context and request.clarification_response is None:
@@ -298,9 +309,68 @@ async def run_pipeline(
         request=request, thread_context=thread_context
     )
     user_context = service._apply_clarification_to_user_context(
-        user_context, request.clarification_response
+        user_context,
+        request.clarification_response,
+        (thread_context or {}).get("clarification"),
     )
     answered_ids = service._answered_clarification_ids(thread_context, request)
+
+    # ---- Safety -----------------------------------------------------------
+    # Decided in code, before any model is asked: a question FoodScholar must
+    # not give instructions for (self-harm, eating-disorder behaviours,
+    # prolonged fasting, home-made infant formula, replacing a medicine) gets
+    # a fixed, localised answer with a referral. Never cached.
+    safety = health_safety.assess(effective_question)
+    if safety.refusal:
+        refusal = health_safety.refusal_answer(safety.refusal, request.language)
+        yield emit("answer_started", {"model": refusal.model_used, "safety": "refused"})
+        yield emit("answer_delta", {"text": refusal.answer})
+        yield emit(
+            "citations",
+            {"citations": [], "confidence": refusal.confidence, "follow_up_suggestions": None},
+        )
+        yield emit(
+            "step",
+            steps.add(
+                "answer",
+                "Answered with a safety notice",
+                detail="This question is answered with fixed guidance and a referral.",
+            ).model_dump(),
+        )
+        response = QAResponse(
+            question=effective_question,
+            mode=request.mode,
+            primary_answer=refusal,
+            retrieved_sources=[],
+            follow_up_suggestions=None,
+            generated_at=datetime.now().isoformat(),
+            cache_hit=False,
+            request_id=request_id,
+            qa_thread_id=request.qa_thread_id,
+            needs_clarification=False,
+            clarification=None,
+            user_context=user_context,
+            reasoning_steps=steps.snapshot(),
+            conversation_context=ConversationContext(
+                summary=conversation_summary,
+                notes=prior_notes,
+                turn_count=len(conversation_state["turns"]) + 1,
+            ),
+        )
+        await service._persist_request(
+            request.model_copy(
+                update={"question": effective_question, "retriever": effective_retriever}
+            ),
+            response,
+            effective_model,
+            False,
+            None,
+            pipeline_meta={"mode": "agentic", "safety": safety.as_meta()},
+        )
+        if request.qa_thread_id and request.clarification_response:
+            await asyncio.to_thread(service._clear_qa_thread, request.qa_thread_id)
+        yield emit("done", response.model_dump())
+        return
 
     # ---- Plan -------------------------------------------------------------
     from agents.qa_planner import QAPlannerAgent, build_fallback_pipeline_plan
@@ -428,11 +498,22 @@ async def run_pipeline(
         effective_retriever=effective_retriever,
         user_context=user_context,
     )
-    if clarification is None and not request.bypass_cache:
+    if (
+        clarification is None
+        and not request.bypass_cache
+        and not carries_prior_conversation
+    ):
         cached = await asyncio.to_thread(service.cache_manager.get, cache_key)
         if cached:
-            cached["cache_hit"] = True
-            cached["request_id"] = request_id
+            # The answer is shared; the thread, summary and context are this
+            # asker's own, whatever the entry holds.
+            cached = service.replay_cached_answer(
+                cached,
+                request_id=request_id,
+                thread_id=request.qa_thread_id,
+                question=effective_question,
+                user_context=user_context,
+            )
             if request.qa_thread_id and request.clarification_response:
                 await asyncio.to_thread(
                     service._clear_qa_thread, request.qa_thread_id
@@ -467,6 +548,19 @@ async def run_pipeline(
             nudges = await _memory_suggestions(request)
             cached["memory_suggestions"] = (
                 None if nudges is None else [n.model_dump() for n in nudges]
+            )
+            # Start this asker's own thread memory, so a follow-up to a
+            # replayed answer still knows what it follows.
+            _spawn_background(
+                asyncio.to_thread(
+                    service._update_conversation_summary,
+                    thread_id=request.qa_thread_id,
+                    previous_summary=None,
+                    question=effective_question,
+                    answer_text=answer_text,
+                    language=request.language,
+                    trace_context=_request_trace_context(request),
+                )
             )
             yield emit("done", cached)
             return
@@ -1010,6 +1104,7 @@ async def run_pipeline(
 
     answer_started = time.monotonic()
     final_answer = None
+    final_event: Dict[str, Any] = {}
     follow_ups: List[str] = []
     claim_verdict_value: Optional[str] = None
     async for event in stream_answer(
@@ -1026,9 +1121,28 @@ async def run_pipeline(
         if event["kind"] == "delta":
             yield emit("answer_delta", {"text": event["text"]})
         elif event["kind"] == "final":
+            final_event = event
             final_answer = event["answer"]
             follow_ups = event["follow_ups"]
             claim_verdict_value = event.get("claim_verdict")
+    # Deterministic notes, appended in code rather than left to the model:
+    # a localised health caveat when the question touches a high-risk topic
+    # (or the planner rated it high risk), and a label when retrieval was off.
+    safety = health_safety.assess(
+        effective_question,
+        planner_risk=plan.risk_level,
+        planner_flags=plan.safety_flags,
+    )
+    if final_answer is not None and not final_event.get("failed"):
+        notes = [health_safety.caveat_text(safety, request.language)]
+        if effective_retriever == "no_rag":
+            notes.append(health_safety.general_knowledge_note(request.language))
+        added = "\n\n".join(n for n in notes if n)
+        if added:
+            yield emit("answer_delta", {"text": "\n\n" + added})
+            final_answer = final_answer.model_copy(
+                update={"answer": health_safety.with_caveat(final_answer.answer, added)}
+            )
     state.timings_ms["answer"] = int((time.monotonic() - answer_started) * 1000)
     state.timings_ms["total"] = int((time.monotonic() - started) * 1000)
 
@@ -1100,12 +1214,16 @@ async def run_pipeline(
 
     from services.qa_service import TTL_QA_RESPONSE
 
-    # The cached answer carries no nudges: they are recomputed per asker.
-    cache_payload = response.model_dump()
-    cache_payload["memory_suggestions"] = None
-    await asyncio.to_thread(
-        service.cache_manager.set, cache_key, cache_payload, TTL_QA_RESPONSE
-    )
+    # Only the user-independent part of a complete answer is shared: no
+    # thread, summary, context or nudges, never a model failure, and never an
+    # answer shaped by a prior conversation.
+    if not carries_prior_conversation and service.answer_is_cacheable(final_event):
+        await asyncio.to_thread(
+            service.cache_manager.set,
+            cache_key,
+            service.cacheable_payload(response),
+            TTL_QA_RESPONSE,
+        )
 
     _spawn_background(
         asyncio.to_thread(
@@ -1131,7 +1249,7 @@ async def run_pipeline(
         effective_model,
         effective_rag,
         None,
-        pipeline_meta=state.pipeline_meta(),
+        pipeline_meta={**state.pipeline_meta(), "safety": safety.as_meta()},
     )
     if request.qa_thread_id and request.clarification_response:
         await asyncio.to_thread(service._clear_qa_thread, request.qa_thread_id)

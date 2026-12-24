@@ -124,8 +124,14 @@ async def stream_levels(
     same generator can be tested without parsing a wire format.
     """
     settings = config.settings
-    max_nodes = max_nodes or settings["KG_STREAM_MAX_NODES"]
-    batch_size = batch_size or settings["KG_STREAM_BATCH_SIZE"]
+    # The server ceiling is a ceiling: a caller may ask for fewer nodes, never
+    # more. (It used to be `max_nodes or ceiling`, so ?max_nodes=10000000
+    # replaced the cap instead of being held to it.)
+    ceiling = int(settings["KG_STREAM_MAX_NODES"])
+    max_nodes = min(max_nodes or ceiling, ceiling)
+    batch_size = min(
+        batch_size or settings["KG_STREAM_BATCH_SIZE"], settings["KG_STREAM_BATCH_SIZE"]
+    )
     started = time.perf_counter()
 
     filters.validate()

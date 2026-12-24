@@ -12,6 +12,7 @@ from typing import Any, Optional
 from config import config
 from models.guidelines import GuideExportJobResponse
 from services.guide_export_workbook import build_guide_workbook, export_filename
+from backend.redis import blocking_client_of
 
 logger = logging.getLogger(__name__)
 
@@ -201,7 +202,7 @@ class GuideExportJobService:
 
     def pop_next_job(self, timeout: int) -> Optional[dict[str, Any]]:
         item = self._redis_call(
-            "redis.blpop(queue)", lambda: self.redis.client.blpop(self.queue_key, timeout=timeout)
+            "redis.blpop(queue)", lambda: blocking_client_of(self.redis).blpop(self.queue_key, timeout=timeout)
         )
         if not item:
             return None

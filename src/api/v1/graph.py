@@ -74,6 +74,10 @@ def _filters(
     has_card: Optional[bool] = None,
 ) -> browse.BrowseFilters:
     """The filter panel as a value object. Every field narrows; none widens."""
+    if depth_max is not None:
+        # Clamped, not refused: deeper than the deepest level is the same
+        # graph, and an unbounded depth only made the walk longer.
+        depth_max = min(depth_max, int(config.settings.get("KG_MAX_DEPTH", 10)))
     return browse.BrowseFilters(
         q=q,
         kind=_csv(kind),

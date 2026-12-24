@@ -8,6 +8,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
+from backend.redis import blocking_client_of
 from config import config
 from services.guideline_enricher import (
     GUIDELINE_ENRICHMENT_VERSION,
@@ -260,7 +261,7 @@ class GuidelineEnrichmentJobService:
     def pop_next_job(self, timeout: int) -> Optional[Dict[str, Any]]:
         item = self._redis_call(
             "redis.blpop(queue)",
-            lambda: self.redis.client.blpop(self.queue_key, timeout=timeout),
+            lambda: blocking_client_of(self.redis).blpop(self.queue_key, timeout=timeout),
         )
         if not item:
             return None

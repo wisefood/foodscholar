@@ -154,7 +154,8 @@ async def import_guidelines_to_guide(
     except GuidelineImportError as exc:
         logger.error("Error importing guidelines for %s: %s", artifact_uuid, exc, exc_info=True)
         status_code = 404 if "not found" in str(exc).lower() else 500
-        raise HTTPException(status_code=status_code, detail=str(exc)) from exc
+        detail = str(exc) if status_code == 404 else "Error importing guidelines; see the service log."
+        raise HTTPException(status_code=status_code, detail=detail) from exc
 
 
 @router.post(
@@ -245,7 +246,7 @@ async def preview_guideline_enrichment(request: GuidelineEnrichmentPreviewReques
             exc,
             exc_info=True,
         )
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
+        raise HTTPException(status_code=500, detail="Internal error; see the service log.") from exc
 
 
 @router.post("/enrichment/enqueue", status_code=202)
@@ -304,7 +305,7 @@ async def backfill_guide_page_summaries(guide_urn: str, dry_run: bool = True):
             "Page-summary backfill for %s failed: %s", guide_urn, exc,
             exc_info=True,
         )
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
+        raise HTTPException(status_code=500, detail="Internal error; see the service log.") from exc
 
 
 @router.get("/corpus/audit")
@@ -319,7 +320,7 @@ async def audit_guideline_corpus():
         return corpus_service.audit()
     except Exception as exc:
         logger.error("Guideline corpus audit failed: %s", exc, exc_info=True)
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
+        raise HTTPException(status_code=500, detail="Internal error; see the service log.") from exc
 
 
 @router.get("/corpus/activation-plan")
@@ -331,7 +332,7 @@ async def get_guideline_activation_plan(require_verified: bool = True):
         return corpus_service.activation_plan(require_verified=require_verified)
     except Exception as exc:
         logger.error("Guideline activation plan failed: %s", exc, exc_info=True)
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
+        raise HTTPException(status_code=500, detail="Internal error; see the service log.") from exc
 
 
 @router.post("/corpus/activate/{guide_urn:path}")
@@ -356,4 +357,4 @@ async def activate_guide_guidelines(
         logger.error(
             "Guideline activation failed for %s: %s", guide_urn, exc, exc_info=True
         )
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
+        raise HTTPException(status_code=500, detail="Internal error; see the service log.") from exc

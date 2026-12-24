@@ -120,6 +120,16 @@ class GroqConnectionPool:
         kwargs = apply_profile(model, kwargs)
         temperature = kwargs.pop("temperature", None)
 
+        # A bound on every call. langchain-groq's default request_timeout is
+        # None, which the Groq SDK takes as "no timeout": a half-open
+        # connection then pinned a worker thread forever, and enough of them
+        # stalled every request in the process. The timeout is per network
+        # read, so a long streamed answer is unaffected.
+        kwargs.setdefault(
+            "timeout", float(config.settings.get("QA_MODEL_TIMEOUT_SECONDS", 60))
+        )
+        kwargs.setdefault("max_retries", int(config.settings.get("QA_MODEL_MAX_RETRIES", 2)))
+
         # Generate pool key (excluding api_key from key for security). The
         # profile-resolved kwargs are part of it, so two callers that differ
         # only in a dropped parameter share one client instead of building two.

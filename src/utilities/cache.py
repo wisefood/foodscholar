@@ -2,11 +2,20 @@
 import hashlib
 import json
 import logging
+import re
 from typing import Optional, Any, Dict
 from datetime import timedelta
 from backend.redis import RedisClientSingleton
 
 logger = logging.getLogger(__name__)
+
+
+def is_safe_cache_pattern(pattern: Optional[str], prefix: str) -> bool:
+    """A clear pattern confined to one cache: '<prefix>*' or '<prefix><hex>[*]'."""
+    if not isinstance(pattern, str):
+        return False
+    rest = pattern[len(prefix):] if pattern.startswith(prefix) else None
+    return rest is not None and re.fullmatch(r"[0-9a-f]{0,32}\*?", rest) is not None and rest != ""
 
 
 class CacheManager:
@@ -130,28 +139,42 @@ class CacheManager:
             logger.error(f"Error deleting from cache: {e}")
             return False
 
-    def clear_pattern(self, pattern: str) -> int:
+    def clear_pattern(self, pattern: str, *, prefix: Optional[str] = None) -> int:
         """
         Clear all keys matching a pattern.
 
         Args:
             pattern: Redis pattern (e.g., 'search_summary:*')
+            prefix: When given, the pattern must be this prefix followed by a
+                hash fragment or '*' (ValueError otherwise). The clear routes
+                pass it so a caller can never reach keys outside their cache.
 
         Returns:
             Number of keys deleted
+
+        Uses SCAN, not KEYS: KEYS blocks Redis for the whole keyspace walk,
+        and this Redis also holds sessions and job queues.
         """
+        if prefix is not None and not is_safe_cache_pattern(pattern, prefix):
+            raise ValueError(f"pattern must look like '{prefix}*' or '{prefix}<hash>'")
         if not self.enabled or not self.redis_client:
             return 0
 
         try:
-            keys = self.redis_client.keys(pattern)
-            if keys:
-                deleted = self.redis_client.delete(*keys)
-                logger.info(f"Cleared {deleted} keys matching pattern: {pattern}")
-                return deleted
-            return 0
+            deleted = 0
+            batch = []
+            for key in self.redis_client.scan_iter(match=pattern, count=500):
+                batch.append(key)
+                if len(batch) >= 500:
+                    deleted += self.redis_client.delete(*batch)
+                    batch = []
+            if batch:
+                deleted += self.redis_client.delete(*batch)
+            if deleted:
+                logger.info("Cleared %s keys matching pattern: %s", deleted, pattern)
+            return deleted
         except Exception as e:
-            logger.error(f"Error clearing cache pattern: {e}")
+            logger.error("Error clearing cache pattern: %s", e)
             return 0
 
     def get_or_compute(

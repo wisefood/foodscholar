@@ -161,8 +161,61 @@ def _build():
             extra={"title": "KnowledgeGraphUnavailable"},
         ) from exc
 
+    _scope_graph_driver(fs)
     logger.info("Knowledge graph stores opened: %s", fs.info())
     return fs
+
+
+class ScopedNeo4jDriver:
+    """A Neo4j driver whose sessions always name the database and access mode.
+
+    The library (foodscholar 0.2.x) opens every session as
+    ``driver.session()``: no database, so it lands in whatever the server or
+    the user defaults to, and write access, so a bug or a future write path
+    could alter the graph, on a server shared with RecipeWrangler. This
+    wrapper supplies both defaults without changing the library; everything
+    else is passed through.
+    """
+
+    def __init__(self, driver: Any, *, database: str, access_mode: str):
+        self._wrapped = driver
+        self._database = database
+        self._access_mode = access_mode
+
+    def session(self, **kwargs: Any):
+        kwargs.setdefault("database", self._database)
+        kwargs.setdefault("default_access_mode", self._access_mode)
+        return self._wrapped.session(**kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._wrapped, name)
+
+
+def _scope_graph_driver(fs: Any) -> None:
+    """Name the database and the access mode on every graph-store session."""
+    store = getattr(fs, "graph_store", None)
+    driver = getattr(store, "_driver", None)
+    if driver is None or isinstance(driver, ScopedNeo4jDriver):
+        return
+    try:
+        import neo4j
+
+        read, write = neo4j.READ_ACCESS, neo4j.WRITE_ACCESS
+    except Exception:  # pragma: no cover - deployment shape
+        read, write = "READ", "WRITE"
+    mode = write if config.settings.get("KG_NEO4J_ACCESS_MODE") == "write" else read
+    database = config.settings.get("KG_NEO4J_DATABASE") or "neo4j"
+    store._driver = ScopedNeo4jDriver(driver, database=database, access_mode=mode)
+    if (config.settings.get("KG_NEO4J_USER") or "neo4j") == "neo4j":
+        logger.warning(
+            "Knowledge graph connects to Neo4j as 'neo4j', the server's built-in "
+            "admin. Create a read-only user for FoodScholar and set KG_NEO4J_USER/"
+            "KG_NEO4J_PASSWORD (see docs/security.md)."
+        )
+    logger.info(
+        "Knowledge graph sessions: database=%s, access=%s", database,
+        "write" if mode == write else "read",
+    )
 
 
 def summary() -> Dict[str, int]:
