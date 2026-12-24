@@ -612,6 +612,19 @@ class Config:
         self.settings["KG_NEO4J_PASSWORD"] = os.getenv(
             "KG_NEO4J_PASSWORD", _auth_password
         )
+        # The FoodScholar graph's database, named on every session. The Neo4j
+        # server is shared with RecipeWrangler (its graph lives in another
+        # database); without a name a session lands in the server's or the
+        # user's default database, whichever that is today.
+        self.settings["KG_NEO4J_DATABASE"] = os.getenv(
+            "KG_NEO4J_DATABASE", os.getenv("NEO4J_DATABASE", "neo4j")
+        )
+        # Sessions are opened read-only: nothing in this service writes the
+        # graph (it is built offline). Set "write" only for a process that
+        # really runs the graph builder.
+        self.settings["KG_NEO4J_ACCESS_MODE"] = (
+            os.getenv("KG_NEO4J_ACCESS_MODE", "read").strip().lower()
+        )
 
         # The browse index. Reads go through the alias; the projector writes
         # <alias>_<graph_version> and repoints it, so a reader never sees a
