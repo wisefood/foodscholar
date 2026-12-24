@@ -439,6 +439,14 @@ class Config:
         self.settings["QA_STREAM_HEARTBEAT_SECONDS"] = int(
             os.getenv("QA_STREAM_HEARTBEAT_SECONDS", "15")
         )
+        # Ceiling on one answer, streamed or not. A run past it ends with an
+        # `error` event (stream) or a 504 (POST /qa/ask) and its model calls
+        # are cancelled, instead of holding a worker for an answer nobody is
+        # waiting for any more. Generous: a repair round on a slow reasoning
+        # model legitimately takes a minute or two.
+        self.settings["QA_ANSWER_DEADLINE_SECONDS"] = float(
+            os.getenv("QA_ANSWER_DEADLINE_SECONDS", "240")
+        )
 
         # Component switches. Production keeps every component on; they exist
         # so an ablation study can turn one off (see docs/qa-ablation.md).

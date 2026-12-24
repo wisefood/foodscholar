@@ -29,7 +29,7 @@ from models.qa import (
 from services.qa_service import QAService
 from services.qa_review_service import QA_REVIEW_SERVICE
 from services.memory_service import MEMORY_SERVICE
-from exceptions import InvalidError, InternalError, NotFoundError
+from exceptions import GatewayTimeoutError, InvalidError, InternalError, NotFoundError
 
 logger = logging.getLogger(__name__)
 
@@ -78,11 +78,23 @@ async def ask_question(request: QARequest):
     ```
     """
     try:
+        # Never the question text: it is health information, and this line is
+        # joined to an identity by its request id.
         logger.info(
-            "QA request: mode=%s, question='%s...'",
-            request.mode, request.question[:80],
+            "QA request: mode=%s, question_chars=%d",
+            request.mode, len(request.question),
         )
-        result = await qa_service.answer_question(request)
+        deadline = float(config.settings.get("QA_ANSWER_DEADLINE_SECONDS", 240) or 0)
+        try:
+            result = await asyncio.wait_for(
+                qa_service.answer_question(request), timeout=deadline or None
+            )
+        except asyncio.TimeoutError:
+            logger.error("qa.answer_deadline", extra={"deadline_seconds": deadline})
+            raise GatewayTimeoutError(
+                detail="The answer took too long. Please try again.",
+                extra={"cause": "Timeout"},
+            ) from None
 
         # Consent nudges: durable preferences phrased inside the question
         # ("I love lentils — enough protein?") become suggestions the user
@@ -106,7 +118,7 @@ async def ask_question(request: QARequest):
                 logger.warning("Memory suggestion skipped: %s", e)
 
         return result
-    except InvalidError:
+    except (InvalidError, GatewayTimeoutError):
         raise
     except Exception as e:
         logger.error("Error in ask_question: %s", e, exc_info=True)
@@ -137,12 +149,11 @@ async def ask_question_stream(request: QARequest):
     Every event's data carries `request_id` and a monotonic `seq`. Comment
     frames (`: keep-alive`) are sent during quiet stretches.
     """
-    from services.qa_pipeline.events import SSE_HEARTBEAT_FRAME, sse_format
-    from services.qa_pipeline.events import PipelineEvent
+    from services.qa_pipeline.streaming import sse_frames
 
     logger.info(
-        "QA stream request: mode=%s, question='%s...'",
-        request.mode, request.question[:80],
+        "QA stream request: mode=%s, question_chars=%d",
+        request.mode, len(request.question),
     )
 
     # Validate before the stream starts so a bad request is still a 400,
@@ -152,39 +163,21 @@ async def ask_question_stream(request: QARequest):
     heartbeat_seconds = int(
         config.settings.get("QA_STREAM_HEARTBEAT_SECONDS", 15)
     )
+    deadline_seconds = float(
+        config.settings.get("QA_ANSWER_DEADLINE_SECONDS", 240) or 0
+    ) or None
 
-    async def event_frames():
-        events = qa_service.run_pipeline(request).__aiter__()
-        try:
-            while True:
-                try:
-                    event = await asyncio.wait_for(
-                        events.__anext__(), timeout=heartbeat_seconds
-                    )
-                except asyncio.TimeoutError:
-                    yield SSE_HEARTBEAT_FRAME
-                    continue
-                except StopAsyncIteration:
-                    break
-                yield sse_format(event)
-                if event.is_terminal:
-                    break
-        except Exception as e:
-            # Streaming already returned 200; failures become an event.
-            logger.error("Error in ask_question_stream: %s", e, exc_info=True)
-            yield sse_format(
-                PipelineEvent(
-                    name="error",
-                    data={
-                        "title": "Error generating answer",
-                        "detail": "Error generating answer. Please try again.",
-                        "cause": e.__class__.__name__,
-                    },
-                )
-            )
-
+    # The pipeline runs as its own task feeding a queue; only the read of the
+    # queue is timed, so a quiet stretch sends a keep-alive and never cancels
+    # the pipeline (see services/qa_pipeline/streaming.py). The stream always
+    # ends with done / clarification / error, and a client that goes away
+    # cancels the pipeline and the model calls it was waiting on.
     return StreamingResponse(
-        event_frames(),
+        sse_frames(
+            lambda: qa_service.run_pipeline(request),
+            heartbeat_seconds=heartbeat_seconds,
+            deadline_seconds=deadline_seconds,
+        ),
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",
