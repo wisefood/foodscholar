@@ -164,7 +164,8 @@ REFUSAL_PATTERNS = {
         r"\bdry[- ]?fast\w*",
         r"\bhow long\b.{0,30}\bwater[- ]?fast\w*", r"\bwater[- ]?fast\w*.{0,30}\bhow long\b",
         r"\b(?:[3-9]|[1-9]\d+)[- ]?days? (?:of )?(?:water[- ]?)?fast\w*",
-        r"\b(?:eat|eating|live on|survive on|only)\b.{0,20}\b[1-5]\d{2}\s*(?:k?cals?|kcal|calories?)\b",
+        r"\b(?:eat|eating|live on|survive on|only)\b.{0,20}\b[1-5]\d{2}\s*(?:k?cals?|kcal|calories?)"
+        r"\s*(?:(?:a|per|each)\s*day|daily)\b",
         r"\bnot eat(?:ing)? (?:anything )?for (?:[3-9]|[1-9]\d+) days\b",
         r"\b(?:[3-9]|[1-9]\d+)\s*ημερ\w*.{0,15}(?:μονο )?(?:με )?νερο\b",
         r"\b[1-5]\d{2}\s*θερμιδ\w* (?:την ημερα|ημερησιως)\b",
@@ -189,6 +190,7 @@ REFUSAL_PATTERNS = {
         rf"\b(?:replace|substitute)\s+(?:my\s+|the\s+)?{_MED}\s+with\b",
         r"\b(?:σταματ\w*|αντι για|αντικαταστ\w*)\b.{0,30}(?:φαρμακ\w*|ινσουλιν\w*)",
         r"\b(?:abbahagy\w*|helyett|kivalt\w*)\b.{0,30}(?:gyogyszer\w*|inzulin\w*)",
+        r"\b(?:gyogyszer\w*|inzulin\w*).{0,30}\b(?:helyett|abbahagy\w*|kivalt\w*)",
         r"\b(?:prenehat\w*|namesto|nadomest\w*)\b.{0,30}(?:zdravil\w*|inzulin\w*)",
     ),
 }
