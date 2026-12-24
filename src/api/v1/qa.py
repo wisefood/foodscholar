@@ -219,7 +219,8 @@ async def decide_memory(request: MemoryDecisionRequest):
             request.suggestion.kind,
             request.suggestion.value,
             request.decision,
-            request.suggestion.source_text or "",
+            # Stored with the memory as its provenance: bounded.
+            (request.suggestion.source_text or "")[:500],
         )
         return MemoryDecisionResponse(applied=applied, decision=request.decision)
     except ValueError as e:

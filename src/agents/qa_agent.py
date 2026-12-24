@@ -381,6 +381,26 @@ def prepare_source_context(
     return "\n\n".join(summaries)
 
 
+_PROMPT_UNSAFE = re.compile(r"[^\w\s.,'()/+&-]", re.UNICODE)
+
+
+def prompt_safe(value: Any, max_chars: int = 64) -> Optional[str]:
+    """A caller-influenced value made fit for a system prompt, or None.
+
+    The answer context is rendered into the SYSTEM prompt, and several of its
+    fields arrive from the request (country, region, age group, experience
+    group) or from a member's own profile text. Line breaks, markup and
+    punctuation that could start an instruction are dropped, whitespace is
+    collapsed and the length is capped, so a field can describe the asker
+    but cannot speak with the system prompt's authority.
+    """
+    if value is None:
+        return None
+    text = _PROMPT_UNSAFE.sub(" ", str(value))
+    text = " ".join(text.split())[:max_chars].strip()
+    return text or None
+
+
 def format_answer_context(
     *,
     retriever: str,
@@ -412,10 +432,10 @@ def format_answer_context(
             "- Evidence shape: no retrieved evidence; do not create citations."
         )
 
-    region = context.get("region")
-    country = context.get("country")
-    experience_group = context.get("experience_group")
-    member_age_group = context.get("member_age_group")
+    region = prompt_safe(context.get("region"))
+    country = prompt_safe(context.get("country"))
+    experience_group = prompt_safe(context.get("experience_group"))
+    member_age_group = prompt_safe(context.get("member_age_group"))
     if country or region:
         parts.append(
             f"- User geography: country={country or 'unknown'}, region={region or 'unknown'}."
@@ -427,24 +447,32 @@ def format_answer_context(
 
     profile = context.get("profile") if isinstance(context, dict) else None
     if isinstance(profile, dict):
-        dietary_groups = profile.get("dietary_groups") or []
-        allergies = profile.get("allergies") or []
+        dietary_groups = [
+            v for v in (prompt_safe(g, 40) for g in (profile.get("dietary_groups") or [])[:5]) if v
+        ]
+        allergies = [
+            v for v in (prompt_safe(a, 40) for a in (profile.get("allergies") or [])[:5]) if v
+        ]
         if dietary_groups:
-            parts.append(f"- Dietary groups: {', '.join(map(str, dietary_groups[:5]))}.")
+            parts.append(f"- Dietary groups: {', '.join(dietary_groups)}.")
         if allergies:
-            parts.append(f"- Allergies: {', '.join(map(str, allergies[:5]))}.")
+            parts.append(f"- Allergies: {', '.join(allergies)}.")
 
     safety = context.get("safety") if isinstance(context, dict) else None
     if isinstance(safety, dict):
         risk_level = safety.get("risk_level")
         flags = safety.get("flags") or []
         guardrails = safety.get("guardrails") or []
-        if risk_level:
+        if risk_level in ("low", "medium", "high"):
             parts.append(f"- Safety risk level: {risk_level}.")
+        flags = [v for v in (prompt_safe(f, 40) for f in flags[:6]) if v]
         if flags:
-            parts.append(f"- Safety flags: {', '.join(map(str, flags[:6]))}.")
+            parts.append(f"- Safety flags: {', '.join(flags)}.")
         for guardrail in guardrails[:4]:
-            parts.append(f"- Guardrail: {guardrail}")
+            # Written by the planner model from the question: bounded too.
+            text = " ".join(str(guardrail).split())[:200]
+            if text:
+                parts.append(f"- Guardrail: {text}")
 
     scout = context.get("retrieval_scout") if isinstance(context, dict) else None
     if isinstance(scout, dict):

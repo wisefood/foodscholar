@@ -35,17 +35,27 @@ class FoodFactsResponse(BaseModel):
     )
 
 
+# Bounds (FS-10). A session is stored verbatim in Redis for days and replayed
+# into every later turn, so one oversized message used to make every turn
+# after it overflow the model's context (and be paid for each time).
+MAX_CHAT_MESSAGE_CHARS = 4000
+MAX_USER_CONTEXT_CHARS = 2000
+MAX_HISTORY_TURNS = 20
+
+
 class SessionStartRequest(BaseModel):
     """Request to start a new session with context."""
 
-    session_id: str
+    session_id: str = Field(min_length=1, max_length=128)
     user_id: str = Field(
-        description="User identifier to track sessions across multiple conversations"
+        max_length=255,
+        description="User identifier to track sessions across multiple conversations",
     )
     user_context: str = Field(
-        description="Context about the user (e.g., dietary preferences, restrictions, goals)"
+        max_length=MAX_USER_CONTEXT_CHARS,
+        description="Context about the user (e.g., dietary preferences, restrictions, goals)",
     )
-    max_history: Optional[int] = 10
+    max_history: Optional[int] = Field(default=10, ge=1, le=MAX_HISTORY_TURNS)
 
 
 class SessionStartResponse(BaseModel):
@@ -57,17 +67,19 @@ class SessionStartResponse(BaseModel):
 
 
 class ChatRequest(BaseModel):
-    session_id: str
-    message: str
+    session_id: str = Field(min_length=1, max_length=128)
+    message: str = Field(min_length=1, max_length=MAX_CHAT_MESSAGE_CHARS)
     user_id: Optional[str] = Field(
         default=None,
+        max_length=255,
         description="Optional: User identifier (only needed if not using /start endpoint)",
     )
     user_context: Optional[str] = Field(
         default=None,
+        max_length=MAX_USER_CONTEXT_CHARS,
         description="Optional: User context (only needed for first message if not using /start endpoint)",
     )
-    max_history: Optional[int] = 10
+    max_history: Optional[int] = Field(default=10, ge=1, le=MAX_HISTORY_TURNS)
 
 
 class ChatResponse(BaseModel):

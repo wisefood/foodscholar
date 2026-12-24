@@ -29,6 +29,7 @@ from models.session import (
 )
 from services.session_store import SESSION_STORE
 import access
+from exceptions import InternalError
 
 logger = logging.getLogger(__name__)
 
@@ -232,8 +233,13 @@ async def start_session(request: SessionStartRequest):
         )
 
     except Exception as e:
-        logger.error(f"Error starting session: {str(e)}")
-        raise HTTPException(status_code=500, detail=f"Error: {str(e)}")
+        # The exception text (provider org, limits, model names, hosts) stays
+        # in the log; the caller gets a generic message.
+        logger.error("Error starting session: %s", e, exc_info=True)
+        raise InternalError(
+            detail="Error starting the session. Please try again.",
+            extra={"cause": e.__class__.__name__},
+        )
 
 
 @router.post("/chat", response_model=ChatResponse)
@@ -298,8 +304,11 @@ async def chat(request: ChatRequest):
     except HTTPException:
         raise
     except Exception as e:
-        logger.error(f"Error processing chat message: {str(e)}")
-        raise HTTPException(status_code=500, detail=f"Error: {str(e)}")
+        logger.error("Error processing chat message: %s", e, exc_info=True)
+        raise InternalError(
+            detail="Error answering the message. Please try again.",
+            extra={"cause": e.__class__.__name__},
+        )
 
 
 @router.get("/users/{user_id}")

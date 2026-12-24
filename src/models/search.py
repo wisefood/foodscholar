@@ -1,5 +1,5 @@
 """Search summary models and schemas."""
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from typing import List, Optional, Literal, Dict, Any
 from datetime import datetime
 
@@ -100,19 +100,43 @@ class ArticleResult(BaseModel):
         populate_by_name = True  # Allows using either 'score' or '_score'
 
 
+#: Results a summary is written from (FS-10). More were accepted without
+#: limit, and every one went into the prompt; extra ones are dropped (in the
+#: order given, i.e. by relevance) rather than refused, so a client sending a
+#: long page still gets its summary.
+MAX_SUMMARY_RESULTS = 20
+MAX_RESULT_TITLE_CHARS = 300
+
+
 class SearchSummaryRequest(BaseModel):
     """Request model for search summarization."""
 
-    query: str = Field(description="Original search query string")
+    query: str = Field(max_length=1000, description="Original search query string")
     results: List[ArticleResult] = Field(
-        description="List of article search results to summarize"
+        description="List of article search results to summarize (first 20 used)"
     )
     language: str = Field(
-        default="en", description="Language for the summary (ISO 639-1 code)"
+        default="en", description="Language for the summary (en, el, hu or sl)"
     )
     user_id: Optional[str] = Field(
-        default=None, description="User ID for tracking and personalization"
+        default=None, max_length=255, description="User ID for tracking and personalization"
     )
+
+    @field_validator("results")
+    @classmethod
+    def _bounded_results(cls, results: List["ArticleResult"]) -> List["ArticleResult"]:
+        results = list(results)[:MAX_SUMMARY_RESULTS]
+        for result in results:
+            if isinstance(result.title, str) and len(result.title) > MAX_RESULT_TITLE_CHARS:
+                result.title = result.title[:MAX_RESULT_TITLE_CHARS]
+        return results
+
+    @field_validator("language", mode="before")
+    @classmethod
+    def _supported_language(cls, value):
+        from utilities.languages import normalize_language
+
+        return normalize_language(value)
     expertise_level: Literal["beginner", "intermediate", "expert"] = Field(
         default="intermediate",
         description="User expertise level to adjust summary complexity",

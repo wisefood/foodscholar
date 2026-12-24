@@ -35,6 +35,9 @@ class DebugDefaultTests(unittest.TestCase):
         self.assertFalse(cfg.settings["SQL_ECHO"])
 
     def test_engines_hide_parameters_and_follow_sql_echo_only(self):
+        from _isolation import own_modules_first
+
+        own_modules_first()
         from backend import postgres
         from config import config
 

@@ -87,10 +87,10 @@ async def enrich_article(request: ArticleInput):
         return result
 
     except Exception as e:
-        logger.error(f"Error enriching article {request.urn}: {e}", exc_info=True)
+        logger.error("Error enriching article %s: %s", request.urn, e, exc_info=True)
         raise HTTPException(
             status_code=500,
-            detail=f"Error enriching article: {str(e)}",
+            detail="Error enriching article. Please try again.",
         )
 
 
@@ -107,7 +107,7 @@ async def get_enrichment_overview():
         return job_service.overview()
     except Exception as exc:
         logger.error("Enrichment overview failed: %s", exc, exc_info=True)
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
+        raise HTTPException(status_code=500, detail="Internal error; see the service log.") from exc
 
 
 @router.post(
@@ -138,7 +138,7 @@ async def enqueue_enrichment_batch_by_criteria(
         raise _queue_unavailable(exc) from exc
     except Exception as exc:
         logger.error("Criteria batch enqueue failed: %s", exc, exc_info=True)
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
+        raise HTTPException(status_code=500, detail="Internal error; see the service log.") from exc
 
 
 @router.get("/batches", response_model=list[EnrichmentBatchSummary])

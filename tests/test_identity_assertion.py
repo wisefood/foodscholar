@@ -335,6 +335,10 @@ class EveryRouteHasAPolicyTests(unittest.TestCase):
         os.environ.setdefault("GROQ_API_KEY", "gsk_test_not_used")
         from fastapi.routing import APIRoute
 
+        from _isolation import own_modules_first
+
+        own_modules_first()
+
         import app as app_module
 
         missing = []

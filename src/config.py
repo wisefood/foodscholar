@@ -608,6 +608,8 @@ class Config:
         self.settings["KG_STREAM_MAX_NODES"] = int(
             os.getenv("KG_STREAM_MAX_NODES", "20000")
         )
+        # Deepest level a filter may ask for (deeper requests are clamped).
+        self.settings["KG_MAX_DEPTH"] = int(os.getenv("KG_MAX_DEPTH", "10"))
         # Default level of detail for a stream that asked for no depth.
         self.settings["KG_STREAM_DEFAULT_DEPTH"] = int(
             os.getenv("KG_STREAM_DEFAULT_DEPTH", "2")

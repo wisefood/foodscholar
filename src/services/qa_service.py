@@ -99,6 +99,7 @@ from services.qa_retrievers import (
 )
 from utilities.cache import CacheManager
 from utilities.ttl_map import TTLMap
+from utilities.languages import normalize_language
 from exceptions import InvalidError
 
 logger = logging.getLogger(__name__)
@@ -328,7 +329,7 @@ class QAService:
         self, language: str = "en"
     ) -> SimpleNutriQuestionsResponse:
         """Return 4 starter nutrition questions with strict Redis caching."""
-        language = (language or "en").strip().lower() or "en"
+        language = normalize_language(language)
         cache_key = self.cache_manager.generate_cache_key(
             prefix="qa",
             data={
@@ -414,7 +415,9 @@ class QAService:
         """
         tips_count = TIPS_OF_THE_DAY_TIPS_COUNT
         did_you_know_count = TIPS_OF_THE_DAY_DID_YOU_KNOW_COUNT
-        language = (language or "en").strip().lower() or "en"
+        # One of the four interface languages: any other value used to be its
+        # own cache key, so varying it forced a fresh generation every call.
+        language = normalize_language(language)
         member_context = self._tip_member_context(member_id)
         cache_data = {
             "type": "tips_of_the_day",
@@ -555,7 +558,7 @@ class QAService:
         error, so the reader's page can fall back to its own questions.
         """
         count = clamp_quiz_count(count)
-        language = (language or "en").strip().lower() or "en"
+        language = normalize_language(language)
         member_context = self._tip_member_context(member_id)
         cache_data: Dict[str, Any] = {
             "type": "daily_quiz",
@@ -1051,6 +1054,7 @@ class QAService:
         user_context = self._apply_clarification_to_user_context(
             user_context,
             request.clarification_response,
+            (thread_context or {}).get("clarification"),
         )
         answered_ids = self._answered_clarification_ids(thread_context, request)
         # The clarifier LLM call is synchronous; keep it off the event loop.
@@ -2080,15 +2084,33 @@ class QAService:
         self,
         user_context: QAUserContext,
         clarification_response: Optional[Any],
+        clarification: Optional[Dict[str, Any]] = None,
     ) -> QAUserContext:
+        """Fold a clarification answer into the asker's region / age group.
+
+        These fields are rendered into the answer's system prompt, so only
+        values this service offered are applied: a selected value must be one
+        of the stored clarification's options, and free text is applied only
+        when it names a country (mapped to its ISO code) or matches an
+        option. Anything else stays where it already is, in the question the
+        user sent (user content), and never becomes system-prompt context.
+        """
         if clarification_response is None or not clarification_response.question_id:
             return user_context
+        stored = clarification if isinstance(clarification, dict) else {}
+        if stored.get("id") and stored.get("id") != clarification_response.question_id:
+            return user_context
 
-        data = user_context.model_dump()
+        options = [o for o in (stored.get("options") or []) if isinstance(o, dict)]
+        offered = {
+            str(o.get("value")).strip(): o
+            for o in options
+            if isinstance(o.get("value"), (str, int)) and str(o.get("value")).strip()
+        }
         selected = [
-            value
+            value.strip()
             for value in clarification_response.selected_values
-            if isinstance(value, str) and value.strip()
+            if isinstance(value, str) and value.strip() in offered
         ]
         free_text = (
             clarification_response.free_text.strip()
@@ -2096,18 +2118,57 @@ class QAService:
             else None
         )
 
+        data = user_context.model_dump()
         if clarification_response.question_id == "country_or_region":
-            value = selected[0] if selected else free_text
+            value = selected[0] if selected else (
+                self._matching_option(free_text, options)
+                or self._country_code_from_text(free_text)
+            )
             if value and value != "general":
-                data["region"] = value
+                data["region"] = value[:128]
                 data["country"] = self._country_from_region(value)
 
         if clarification_response.question_id == "target_age_group":
-            value = selected[0] if selected else free_text
+            value = selected[0] if selected else self._matching_option(free_text, options)
             if value:
-                data["member_age_group"] = value
+                data["member_age_group"] = value[:64]
 
         return QAUserContext(**data)
+
+    @staticmethod
+    def _matching_option(text: Optional[str], options: List[Dict[str, Any]]) -> Optional[str]:
+        """The value of the option whose value or label ``text`` names."""
+        if not text:
+            return None
+        needle = text.strip().casefold()
+        for option in options:
+            value = option.get("value")
+            label = option.get("label")
+            if value is None:
+                continue
+            if needle in {str(value).casefold(), str(label or "").casefold()}:
+                return str(value)
+        return None
+
+    @staticmethod
+    def _country_code_from_text(text: Optional[str]) -> Optional[str]:
+        """An ISO 3166 alpha-2 code for a country named in free text, or None."""
+        if not text or len(text) > 128:
+            return None
+        try:
+            import pycountry
+        except Exception:  # pragma: no cover - deployment shape
+            return None
+        candidates = [text] + [part for part in re.split(r"[,/;()]", text) if part.strip()]
+        for candidate in candidates:
+            candidate = candidate.strip()
+            if len(candidate) < 2:
+                continue
+            try:
+                return pycountry.countries.lookup(candidate).alpha_2
+            except LookupError:
+                continue
+        return None
 
     def _store_qa_thread(
         self,
@@ -2173,11 +2234,13 @@ class QAService:
             for option in options
             if isinstance(option, dict)
         }
+        # Only options that were offered; free text is the place for anything
+        # else (and it is length-limited by the request model).
         selected = [
-            labels_by_value.get(str(value), str(value))
+            str(labels_by_value[str(value)])
             for value in response.get("selected_values", [])
-            if value
-        ]
+            if value and str(value) in labels_by_value
+        ][:5]
         free_text = response.get("free_text")
         parts = selected
         if isinstance(free_text, str) and free_text.strip():

@@ -1,10 +1,11 @@
 """Q&A models and schemas for non-contextual question answering."""
 from datetime import datetime
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 from typing import Any, Dict, List, Optional, Literal
 
 from config import config
+from utilities.languages import normalize_language
 
 
 # Both are deployment configuration (QA_AVAILABLE_MODELS / QA_DEFAULT_MODEL).
@@ -58,10 +59,16 @@ class ClarificationAnswer(BaseModel):
 
     question_id: Optional[str] = Field(
         default=None,
+        max_length=64,
         description="ClarificationRequest.id being answered",
     )
+    # Bounded: each value used to be free text of any length, and the first
+    # one became the asker's region or age group in the system prompt. Only
+    # values that are options of the stored clarification are applied (see
+    # QAService._apply_clarification_to_user_context).
     selected_values: List[str] = Field(
         default_factory=list,
+        max_length=5,
         description="Selected option values for choice-based clarifications",
     )
     free_text: Optional[str] = Field(
@@ -69,6 +76,14 @@ class ClarificationAnswer(BaseModel):
         max_length=500,
         description="Free-text clarification when choices are insufficient",
     )
+
+    @field_validator("selected_values")
+    @classmethod
+    def _bounded_values(cls, values: List[str]) -> List[str]:
+        for value in values:
+            if len(value) > 100:
+                raise ValueError("each selected value is at most 100 characters")
+        return values
 
 
 class QAUserContext(BaseModel):
@@ -354,14 +369,19 @@ class QARequest(BaseModel):
     )
     language: str = Field(
         default="en",
-        description="Language for the answer (ISO 639-1 code)",
+        description=(
+            "Language for the answer: en, el, hu or sl (ISO 639-1). Region "
+            "subtags are accepted ('hu-HU'); anything else answers in English."
+        ),
     )
     user_id: Optional[str] = Field(
         default=None,
+        max_length=255,
         description="Optional user identifier for tracking",
     )
     member_id: Optional[str] = Field(
         default=None,
+        max_length=255,
         description="Optional member identifier for tracking",
     )
     experience_group: Optional[str] = Field(
@@ -424,6 +444,7 @@ class QARequest(BaseModel):
     )
     qa_thread_id: Optional[str] = Field(
         default=None,
+        max_length=64,
         description=(
             "Short-horizon QA thread id returned when the service asks a "
             "clarification question."
@@ -433,6 +454,12 @@ class QARequest(BaseModel):
         default=None,
         description="Structured answer to a clarification request.",
     )
+    @field_validator("language", mode="before")
+    @classmethod
+    def _supported_language(cls, value: Any) -> str:
+        # Templated into system prompts and cache keys: only a known code.
+        return normalize_language(value)
+
     intent: Literal["answer", "claim_check"] = Field(
         default="answer",
         description=(
@@ -792,11 +819,37 @@ class MemorySuggestion(BaseModel):
     )
 
 
+class MemorySuggestionEcho(MemorySuggestion):
+    """A suggestion as a client echoes it back: bounded, because an accepted
+    one is written to the member's profile, which feeds FoodChat's and
+    FoodScholar's prompts. (The suggestions this service emits are short by
+    construction; only the echo needs the limits.)"""
+
+    id: str = Field(max_length=64, description="Client-echoed suggestion id")
+    value: str = Field(
+        max_length=64, description="Canonical lowercase item / goal slug / pattern"
+    )
+    statement: str = Field(max_length=500, description="The nudge question shown to the user")
+    contradicts: Optional[List[str]] = Field(default=None, max_length=10)
+    source_text: Optional[str] = Field(
+        default=None,
+        max_length=1000,
+        description="The question this was inferred from (stored truncated to 500)",
+    )
+
+    @field_validator("contradicts")
+    @classmethod
+    def _short_items(cls, values: Optional[List[str]]) -> Optional[List[str]]:
+        if values and any(len(v) > 64 for v in values):
+            raise ValueError("each contradicted value is at most 64 characters")
+        return values
+
+
 class MemoryDecisionRequest(BaseModel):
     """User's answer to a memory nudge (client echoes the suggestion back)."""
 
-    member_id: str = Field(description="Member whose profile is affected")
-    suggestion: MemorySuggestion
+    member_id: str = Field(max_length=255, description="Member whose profile is affected")
+    suggestion: MemorySuggestionEcho
     decision: Literal["accept", "decline"]
 
 
@@ -815,7 +868,8 @@ class QAFeedbackRequest(BaseModel):
     """Request model for submitting feedback on QA answers."""
 
     request_id: str = Field(
-        description="The request_id from the QAResponse being evaluated"
+        max_length=64,
+        description="The request_id from the QAResponse being evaluated",
     )
     preferred_answer: Optional[Literal["a", "b", "neither", "both"]] = Field(
         default=None,
@@ -842,13 +896,16 @@ class QAFeedbackRequest(BaseModel):
     )
     user_id: Optional[str] = Field(
         default=None,
+        max_length=255,
         description=(
             "Keycloak subject of the person giving feedback. Stamped by the "
             "gateway from the verified token, never supplied by a browser."
         ),
     )
     member_id: Optional[str] = Field(
-        default=None, description="Household member the feedback was given as."
+        default=None,
+        max_length=255,
+        description="Household member the feedback was given as.",
     )
 
     @model_validator(mode="after")

@@ -308,7 +308,9 @@ async def run_pipeline(
         request=request, thread_context=thread_context
     )
     user_context = service._apply_clarification_to_user_context(
-        user_context, request.clarification_response
+        user_context,
+        request.clarification_response,
+        (thread_context or {}).get("clarification"),
     )
     answered_ids = service._answered_clarification_ids(thread_context, request)
 

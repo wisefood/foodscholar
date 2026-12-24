@@ -337,7 +337,8 @@ async def chat_stream(request: Request, session_id: str, body: ChatRequest,
         except Exception as exc:  # noqa: BLE001
             logger.exception("integrator: stream failed")
             yield ("event: error\ndata: "
-                   + json.dumps({"detail": f"{type(exc).__name__}: {exc}"[:400]})
+                   + json.dumps({"detail": "The integrator turn failed; see the service log.",
+                                 "cause": type(exc).__name__})
                    + "\n\n")
 
     return StreamingResponse(
