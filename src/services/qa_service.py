@@ -98,6 +98,7 @@ from services.qa_retrievers import (
     guideline_tip_pool_query,
 )
 from utilities.cache import CacheManager
+from utilities.ttl_map import TTLMap
 from exceptions import InvalidError
 
 logger = logging.getLogger(__name__)
@@ -111,6 +112,8 @@ TTL_QA_CLARIFICATION_THREAD = 1800  # 30 minutes
 # A day, not an hour: a conversation the user resumes after lunch or the next
 # morning should still know itself. The UI persists the thread id just as long.
 TTL_QA_CONVERSATION = 86400
+# Who a thread belongs to. As long as the conversation it names.
+TTL_QA_THREAD_OWNER = TTL_QA_CONVERSATION
 # How many recent exchanges travel verbatim alongside the compacted summary
 # (sliding window: full fidelity for what was just said, compaction for the rest).
 QA_CONVERSATION_VERBATIM_TURNS = 2
@@ -256,7 +259,12 @@ class QAService:
         self._simple_question_llm = None
         self._conversation_summary_llm = None
         self._simple_question_redis = None
-        self._qa_threads: Dict[str, Dict[str, Any]] = {}
+        # Process-local mirrors of Redis state, bounded and expiring (a plain
+        # dict here kept every unanswered clarification forever).
+        self._qa_threads = TTLMap(
+            ttl_seconds=TTL_QA_CLARIFICATION_THREAD, max_entries=5000
+        )
+        self._thread_owners = TTLMap(ttl_seconds=TTL_QA_THREAD_OWNER, max_entries=20000)
         self._retriever_adapters = QARetrieverAdapters(
             embed_query=self._embed_query,
             articles_index=self.INDEX_NAME,
@@ -1010,6 +1018,9 @@ class QAService:
         request_id = str(uuid.uuid4())
 
         self._validate_request(request)
+        # Same thread binding as the agentic pipeline: only this asker's own,
+        # server-issued thread is continued.
+        request = self.bind_thread(request)
 
         effective_model = self._resolve_model(request)
         effective_retriever = self._resolve_retriever(request)
@@ -1089,8 +1100,9 @@ class QAService:
                 user_context=user_context,
             )
 
-        # A bypass counts as a lookup that already ran and missed.
-        cache_checked = request.bypass_cache
+        # A bypass counts as a lookup that already ran and missed. So does a
+        # follow-up: its answer depends on the thread, not only the question.
+        cache_checked = request.bypass_cache or bool(conversation_summary)
         # Cache check
         cache_key = self._build_cache_key(
             request,
@@ -1102,9 +1114,14 @@ class QAService:
             cache_checked = True
             cached = self.cache_manager.get(cache_key)
             if cached:
-                logger.info("Cache hit for QA: %s...", effective_question[:50])
-                cached["cache_hit"] = True
-                cached["request_id"] = request_id
+                logger.info("Cache hit for QA")
+                cached = self.replay_cached_answer(
+                    cached,
+                    request_id=request_id,
+                    thread_id=request.qa_thread_id,
+                    question=effective_question,
+                    user_context=user_context,
+                )
                 if request.qa_thread_id and request.clarification_response:
                     self._clear_qa_thread(request.qa_thread_id)
                 return QAResponse(**cached)
@@ -1159,9 +1176,14 @@ class QAService:
         if not cache_checked:
             cached = self.cache_manager.get(cache_key)
             if cached:
-                logger.info("Cache hit for QA: %s...", effective_question[:50])
-                cached["cache_hit"] = True
-                cached["request_id"] = request_id
+                logger.info("Cache hit for QA")
+                cached = self.replay_cached_answer(
+                    cached,
+                    request_id=request_id,
+                    thread_id=request.qa_thread_id,
+                    question=effective_question,
+                    user_context=user_context,
+                )
                 if request.qa_thread_id and request.clarification_response:
                     self._clear_qa_thread(request.qa_thread_id)
                 return QAResponse(**cached)
@@ -1251,10 +1273,18 @@ class QAService:
             user_context=user_context,
         )
 
-        # Cache only non-dual responses
-        if secondary_answer is None:
+        # Cache only non-dual, complete answers to questions asked outside a
+        # conversation, and only their user-independent part.
+        if (
+            secondary_answer is None
+            and not conversation_summary
+            and (primary_answer.citations or primary_answer.confidence != "low")
+            and not (primary_answer.answer or "").startswith(
+                "Unable to generate an answer"
+            )
+        ):
             self.cache_manager.set(
-                cache_key, response.model_dump(), ttl=TTL_QA_RESPONSE
+                cache_key, self.cacheable_payload(response), ttl=TTL_QA_RESPONSE
             )
 
         # Update the running thread summary for the next free-form follow-up.
@@ -1763,6 +1793,136 @@ class QAService:
     def _clear_qa_thread(self, thread_id: str) -> None:
         self._qa_threads.pop(thread_id, None)
         self.thread_store.delete(f"qa_thread:{thread_id}")
+
+    # ------------------------------------------------------ thread ownership --
+    #
+    # A thread's memory (pending clarification, running summary with the last
+    # questions verbatim, research notes) is the asker's. It used to be loaded
+    # by id alone, ids were accepted from the client as-is, and a cached answer
+    # carried the first asker's thread id and summary to everyone who asked the
+    # same question. Now every thread id is minted here, recorded with its
+    # owner, and honoured only for that owner.
+
+    @staticmethod
+    def _thread_owner_key(thread_id: str) -> str:
+        return f"qa_thread_owner:{thread_id}"
+
+    @staticmethod
+    def asker_key(request: QARequest) -> str:
+        """Who a thread belongs to: the user, else the member, else anonymous.
+
+        Anonymous threads are still unguessable (server-minted UUIDs that are
+        never replayed to anyone else), which is all the protection a caller
+        without an identity can have.
+        """
+        if request.user_id:
+            return f"user:{request.user_id}"
+        if request.member_id:
+            return f"member:{request.member_id}"
+        return "anonymous"
+
+    def _thread_owner(self, thread_id: str) -> Optional[str]:
+        record = self.thread_store.get(self._thread_owner_key(thread_id))
+        if isinstance(record, dict) and isinstance(record.get("owner"), str):
+            return record["owner"]
+        owner = self._thread_owners.get(thread_id)
+        return owner if isinstance(owner, str) else None
+
+    def _record_thread_owner(self, thread_id: str, owner: str) -> None:
+        self._thread_owners.set(thread_id, owner)
+        self.thread_store.set(
+            self._thread_owner_key(thread_id),
+            {"owner": owner, "updated_at": datetime.now(timezone.utc).isoformat()},
+            ttl=TTL_QA_THREAD_OWNER,
+        )
+
+    def bind_thread(self, request: QARequest) -> QARequest:
+        """The request with a thread id this asker may use.
+
+        The id the client sent is kept only when this service issued it to the
+        same asker; anything else (an id it never issued, one that expired, or
+        another asker's) is replaced by a fresh one, so nothing of that thread
+        is loaded or written. Always returns a request carrying a thread id.
+        """
+        owner = self.asker_key(request)
+        requested = (request.qa_thread_id or "").strip() or None
+        if requested:
+            current_owner = self._thread_owner(requested)
+            if current_owner == owner:
+                self._record_thread_owner(requested, owner)  # refresh the TTL
+                return request
+            logger.info(
+                "qa.thread_rebound",
+                extra={"reason": "foreign" if current_owner else "unknown"},
+            )
+        thread_id = str(uuid.uuid4())
+        self._record_thread_owner(thread_id, owner)
+        return request.model_copy(update={"qa_thread_id": thread_id})
+
+    # ----------------------------------------------------- answer cache hygiene --
+
+    #: What a cached answer may never carry: these belong to the asker, not
+    #: to the question.
+    _ASKER_FIELDS = (
+        "qa_thread_id",
+        "conversation_context",
+        "user_context",
+        "memory_suggestions",
+        "request_id",
+    )
+
+    @classmethod
+    def cacheable_payload(cls, response: QAResponse) -> Dict[str, Any]:
+        """The user-independent part of an answer, for the shared cache."""
+        payload = response.model_dump()
+        for key in cls._ASKER_FIELDS:
+            payload[key] = None
+        payload["request_id"] = ""
+        return payload
+
+    @staticmethod
+    def answer_is_cacheable(final_event: Dict[str, Any]) -> bool:
+        """Only a complete, well-formed answer is cached.
+
+        A model failure ("Unable to generate an answer...") or a stream that
+        broke off produces an answer too, and caching it served the failure
+        to everyone asking that question for a day.
+        """
+        answer = final_event.get("answer")
+        if answer is None or final_event.get("failed"):
+            return False
+        if not (getattr(answer, "answer", "") or "").strip():
+            return False
+        return bool(final_event.get("parsed_trailer")) or bool(
+            getattr(answer, "citations", None)
+        )
+
+    @staticmethod
+    def replay_cached_answer(
+        cached: Dict[str, Any],
+        *,
+        request_id: str,
+        thread_id: Optional[str],
+        question: str,
+        user_context: Optional[QAUserContext],
+    ) -> Dict[str, Any]:
+        """A cached answer, re-addressed to this asker.
+
+        Whatever an entry holds (entries written before this change carried
+        the first asker's thread, summary and context), the asker-specific
+        fields are replaced with this request's own.
+        """
+        payload = dict(cached)
+        payload["cache_hit"] = True
+        payload["request_id"] = request_id
+        payload["qa_thread_id"] = thread_id
+        payload["question"] = question
+        payload["user_context"] = (
+            user_context.model_dump() if user_context is not None else None
+        )
+        payload["conversation_context"] = {"summary": None, "notes": [], "turn_count": 1}
+        payload["memory_suggestions"] = None
+        return payload
 
     def _conversation_cache_key(self, thread_id: str) -> str:
         return f"qa_conversation:{thread_id}"
@@ -4020,7 +4180,9 @@ class QAService:
         retriever = effective_retriever or self._resolve_retriever(request)
         context = user_context.model_dump(exclude_none=True) if user_context else {}
         data: Dict[str, Any] = {
-            "version": 4,
+            # v5: entries no longer carry the asker's thread, summary or
+            # context, and failures are not cached. A v4 entry may hold both.
+            "version": 5,
             "question": effective_question.strip().lower(),
             "mode": request.mode,
             "model": self._resolve_model(request),

@@ -237,6 +237,10 @@ async def run_pipeline(
     started = time.monotonic()
 
     service._validate_request(request)
+    # A thread id this asker may use: the one sent, if this service issued it
+    # to them; otherwise a fresh one, and nothing of the other thread is read
+    # or written. From here on request.qa_thread_id is always set.
+    request = await asyncio.to_thread(service.bind_thread, request)
     effective_model = service._resolve_model(request)
     effective_retriever = service._resolve_retriever(request)
     effective_rag = effective_retriever != "no_rag"
@@ -269,6 +273,12 @@ async def run_pipeline(
     prior_conversation_text = service.compose_prior_conversation(conversation_state)
     prior_notes = await asyncio.to_thread(
         _load_prior_notes, service, request.qa_thread_id if memory_on else None
+    )
+    # A follow-up is answered in the light of its thread, so neither its
+    # question nor its answer means the same thing for anyone else: such a
+    # request never reads or writes the shared answer cache.
+    carries_prior_conversation = bool(
+        conversation_summary or conversation_state["turns"] or prior_notes
     )
 
     # A pending clarification the client did not answer is re-served verbatim.
@@ -428,11 +438,22 @@ async def run_pipeline(
         effective_retriever=effective_retriever,
         user_context=user_context,
     )
-    if clarification is None and not request.bypass_cache:
+    if (
+        clarification is None
+        and not request.bypass_cache
+        and not carries_prior_conversation
+    ):
         cached = await asyncio.to_thread(service.cache_manager.get, cache_key)
         if cached:
-            cached["cache_hit"] = True
-            cached["request_id"] = request_id
+            # The answer is shared; the thread, summary and context are this
+            # asker's own, whatever the entry holds.
+            cached = service.replay_cached_answer(
+                cached,
+                request_id=request_id,
+                thread_id=request.qa_thread_id,
+                question=effective_question,
+                user_context=user_context,
+            )
             if request.qa_thread_id and request.clarification_response:
                 await asyncio.to_thread(
                     service._clear_qa_thread, request.qa_thread_id
@@ -467,6 +488,19 @@ async def run_pipeline(
             nudges = await _memory_suggestions(request)
             cached["memory_suggestions"] = (
                 None if nudges is None else [n.model_dump() for n in nudges]
+            )
+            # Start this asker's own thread memory, so a follow-up to a
+            # replayed answer still knows what it follows.
+            _spawn_background(
+                asyncio.to_thread(
+                    service._update_conversation_summary,
+                    thread_id=request.qa_thread_id,
+                    previous_summary=None,
+                    question=effective_question,
+                    answer_text=answer_text,
+                    language=request.language,
+                    trace_context=_request_trace_context(request),
+                )
             )
             yield emit("done", cached)
             return
@@ -1010,6 +1044,7 @@ async def run_pipeline(
 
     answer_started = time.monotonic()
     final_answer = None
+    final_event: Dict[str, Any] = {}
     follow_ups: List[str] = []
     claim_verdict_value: Optional[str] = None
     async for event in stream_answer(
@@ -1026,6 +1061,7 @@ async def run_pipeline(
         if event["kind"] == "delta":
             yield emit("answer_delta", {"text": event["text"]})
         elif event["kind"] == "final":
+            final_event = event
             final_answer = event["answer"]
             follow_ups = event["follow_ups"]
             claim_verdict_value = event.get("claim_verdict")
@@ -1100,12 +1136,16 @@ async def run_pipeline(
 
     from services.qa_service import TTL_QA_RESPONSE
 
-    # The cached answer carries no nudges: they are recomputed per asker.
-    cache_payload = response.model_dump()
-    cache_payload["memory_suggestions"] = None
-    await asyncio.to_thread(
-        service.cache_manager.set, cache_key, cache_payload, TTL_QA_RESPONSE
-    )
+    # Only the user-independent part of a complete answer is shared: no
+    # thread, summary, context or nudges, never a model failure, and never an
+    # answer shaped by a prior conversation.
+    if not carries_prior_conversation and service.answer_is_cacheable(final_event):
+        await asyncio.to_thread(
+            service.cache_manager.set,
+            cache_key,
+            service.cacheable_payload(response),
+            TTL_QA_RESPONSE,
+        )
 
     _spawn_background(
         asyncio.to_thread(

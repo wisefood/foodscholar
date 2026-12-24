@@ -192,9 +192,11 @@ async def stream_answer(
 
     Yields ``{"kind": "delta", "text": str}`` for each streamed answer chunk
     and finally ``{"kind": "final", "answer": QAAnswer, "follow_ups": [...],
-    "parsed_trailer": bool, "claim_verdict": str | None}``. ``claim_verdict``
-    is only ever set for ``intent="claim_check"``, read from the trailer's
-    ``verdict`` key.
+    "parsed_trailer": bool, "claim_verdict": str | None, "failed": bool}``.
+    ``claim_verdict`` is only ever set for ``intent="claim_check"``, read from
+    the trailer's ``verdict`` key. ``failed`` is true when the model call broke
+    (the answer is then an apology or whatever arrived before the break), so
+    the caller can refuse to cache it.
     """
     claim_check = intent == CLAIM_CHECK_INTENT
     rag_used = bool(payloads)
@@ -305,6 +307,7 @@ async def stream_answer(
             "follow_ups": [],
             "parsed_trailer": False,
             "claim_verdict": None,
+            "failed": True,
         }
         return
 
@@ -366,6 +369,7 @@ async def stream_answer(
             "follow_ups": [],
             "parsed_trailer": parsed_trailer,
             "claim_verdict": None,
+            "failed": True,
         }
         return
 
@@ -396,4 +400,5 @@ async def stream_answer(
         "follow_ups": [str(f) for f in follow_ups if f][:5],
         "parsed_trailer": parsed_trailer,
         "claim_verdict": claim_verdict,
+        "failed": failed,
     }
