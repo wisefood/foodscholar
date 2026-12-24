@@ -24,7 +24,10 @@ transformers==4.49.0
 # off Groq's retired Compound systems (switched off 21 September 2026) onto
 # the built-in browser search, with a DuckDuckGo fallback; anything older
 # cannot search the web at all.
-wisefood>=0.0.42
+# Pinned exactly (was >=0.0.42): a new client release changed production
+# behaviour at the next image build without any change here. 0.0.42 is what
+# the >= resolved to on 2026-12-24. Bump deliberately.
+wisefood==0.0.42
 # The catalog tools resolve a country or language to the ISO code the
 # catalog actually stores. It arrives with the [mcp] extra, which this image
 # deliberately does not install (see above), so it is named here directly —
