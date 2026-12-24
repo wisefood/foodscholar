@@ -51,6 +51,7 @@ call to Langfuse when observability is enabled.
 - [Building the Image](#building-the-image)
 - [Testing](#testing)
 - [Development Notes](#development-notes)
+- [Security and Robustness Controls](#security-and-robustness-controls)
 - [Operational Caveats](#operational-caveats)
 - [License](#license)
 
@@ -970,15 +971,24 @@ ones need a manual plan.
 
 ---
 
+## Security and Robustness Controls
+
+The signed gateway identity (`X-WiseFood-Identity`, opt-in with `FOODSCHOLAR_ASSERTION_SECRET`),
+per-route access policies, the Neo4j least-privilege setup, probes (`/health/live`,
+`/health/ready`), timeouts, the account-erasure endpoint and the settings they introduce are
+described, with the gateway changes and the deploy order they need, in
+[docs/security.md](docs/security.md).
+
 ## Operational Caveats
 
 Things a new operator or reviewer should know before deploying this service.
 
-- **No authentication.** FoodScholar exposes no auth of its own; it is an internal service designed
-  to sit behind the `wisefood-api` gateway, which enforces Keycloak roles on the routes it proxies.
+- **Identity comes from the gateway.** FoodScholar does not authenticate users itself; it sits
+  behind the `wisefood-api` gateway. With `FOODSCHOLAR_ASSERTION_SECRET` set it accepts identity
+  and roles only from the gateway's signed `X-WiseFood-Identity` header; without it, it trusts the
+  ids in bodies and query strings and logs a warning (see [docs/security.md](docs/security.md)).
   **Do not expose this service directly to the internet.**
-- **CORS is fully open.** `allow_origins=["*"]` in `src/app.py` is a development default and should
-  be narrowed for production.
+- **CORS is off** unless `CORS_ALLOW_ORIGINS` lists origins.
 - **Reader expertise level is client-supplied.** `expert_only` visibility is therefore a
   presentation control, not a security boundary — anyone can declare themselves an expert. Material
   that genuinely must not be disclosed needs a role-backed, server-enforced gate.
