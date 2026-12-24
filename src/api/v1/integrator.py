@@ -13,14 +13,46 @@ import json
 import logging
 from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, Header, Query, Request
+from fastapi import APIRouter, Depends, Header, Query, Request
 from pydantic import BaseModel, Field
 
+import access
+import identity
 from routers.generic import render
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter(prefix="/integrator", tags=["Source Integrator"])
+
+async def _bind_user_sub(request: Request) -> None:
+    """Refuse a `user_sub` (query or JSON body) that is not the asserted caller.
+
+    Every integrator route names its curator as `user_sub`, in the query for
+    reads and in the body for writes. With identity assertions on, that value
+    must be the subject the gateway signed; a router-level check covers every
+    route, including ones added later. A no-op when assertions are off.
+    """
+    if not identity.enforcing():
+        return
+    claimed = [request.query_params.get("user_sub")]
+    if request.method in ("POST", "PUT", "PATCH") and "json" in (
+        request.headers.get("content-type") or ""
+    ):
+        try:
+            body = await request.json()
+        except Exception:
+            body = None
+        if isinstance(body, dict):
+            claimed.append(body.get("user_sub"))
+    for value in claimed:
+        if value is not None:
+            access.bind_user(str(value))
+
+
+router = APIRouter(
+    prefix="/integrator",
+    tags=["Source Integrator"],
+    dependencies=[Depends(_bind_user_sub)],
+)
 
 
 #: The caller's own bearer, forwarded by the gateway.
@@ -232,6 +264,9 @@ async def audit(request: Request, user_sub: str,
     somehow not identified sees nothing instead of everything.
     """
     service = _service()
+    # With identity assertions on, admin comes from the signed roles, never
+    # from the query string.
+    is_admin = access.is_admin(is_admin)
     return {"tool_calls": service.tool_calls(session_id=session_id,
                                              proposal_id=proposal_id, limit=limit,
                                              user_sub=user_sub, is_admin=is_admin)}

@@ -28,6 +28,7 @@ from models.session import (
     FoodFactsResponse,
 )
 from services.session_store import SESSION_STORE
+import access
 
 logger = logging.getLogger(__name__)
 
@@ -49,7 +50,12 @@ def _new_session_doc(user_id: str, user_context: str = "") -> dict:
 
 
 def _require_owner(session_data: dict, user_id: Optional[str], session_id: str) -> None:
-    """Reject any access where the caller's user_id does not match the owner."""
+    """Reject any access where the caller's user_id does not match the owner.
+
+    With identity assertions on, ``user_id`` is the asserted subject (callers
+    pass it through ``access.bind_user`` first), so naming another user in the
+    body or query no longer opens their session.
+    """
     if not user_id or session_data.get("user_id") != user_id:
         raise HTTPException(
             status_code=403,
@@ -188,6 +194,7 @@ if provided without making them feel uncomfortable by repeating it. Ask them wha
 @router.post("/start", response_model=SessionStartResponse)
 async def start_session(request: SessionStartRequest):
     """Start a new session with user context and get a greeting."""
+    request.user_id = access.bind_user(request.user_id)
     existing = SESSION_STORE.get(request.session_id)
     if existing is not None and existing.get("user_id") != request.user_id:
         raise HTTPException(
@@ -232,6 +239,7 @@ async def start_session(request: SessionStartRequest):
 @router.post("/chat", response_model=ChatResponse)
 async def chat(request: ChatRequest):
     """Send a message and get a structured response from the food facts assistant."""
+    request.user_id = access.bind_user(request.user_id)
     session_data = SESSION_STORE.get(request.session_id)
 
     if session_data is None:
@@ -297,6 +305,8 @@ async def chat(request: ChatRequest):
 @router.get("/users/{user_id}")
 async def get_user_sessions(user_id: str):
     """Get all sessions for a specific user."""
+    # The path names whose sessions to list: only that user, or an admin.
+    access.owns_or_admin(user_id)
     sessions = []
     for session_id in SESSION_STORE.list_user_sessions(user_id):
         session_data = SESSION_STORE.get(session_id)
@@ -327,6 +337,7 @@ async def get_user_sessions(user_id: str):
 @router.get("/{session_id}/context")
 async def get_context(session_id: str, user_id: str):
     """Retrieve user context for a session."""
+    user_id = access.bind_user(user_id)
     session_data = SESSION_STORE.get(session_id)
     if session_data is None:
         raise HTTPException(status_code=404, detail="Session context not found")
@@ -339,6 +350,7 @@ async def get_context(session_id: str, user_id: str):
 @router.get("/{session_id}/history")
 async def get_history(session_id: str, user_id: str):
     """Retrieve conversation history for a session."""
+    user_id = access.bind_user(user_id)
     session_data = SESSION_STORE.get(session_id)
     if session_data is None:
         raise HTTPException(status_code=404, detail="Session not found")
@@ -368,6 +380,7 @@ async def get_history(session_id: str, user_id: str):
 @router.delete("/{session_id}/history")
 async def clear_history(session_id: str, user_id: str):
     """Clear conversation history for a session."""
+    user_id = access.bind_user(user_id)
     session_data = SESSION_STORE.get(session_id)
     if session_data is None:
         raise HTTPException(status_code=404, detail="Session not found")
@@ -383,6 +396,7 @@ async def clear_history(session_id: str, user_id: str):
 @router.delete("/{session_id}")
 async def delete_session(session_id: str, user_id: str):
     """Delete entire session including context."""
+    user_id = access.bind_user(user_id)
     session_data = SESSION_STORE.get(session_id)
     if session_data is None:
         raise HTTPException(status_code=404, detail="Session not found")

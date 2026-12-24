@@ -1,11 +1,13 @@
 """Search summary API endpoints."""
+import asyncio
 import logging
 from fastapi import APIRouter, Query
 from typing import Optional
 from models.search import SearchSummaryRequest, SearchSummaryResponse
 from services.search_summarizer import SearchSummarizer
 from config import config
-from exceptions import InternalError
+from exceptions import InternalError, InvalidError
+import access
 
 logger = logging.getLogger(__name__)
 
@@ -57,6 +59,7 @@ async def summarize_search(request: SearchSummaryRequest):
     - Follow-up question suggestions
     - Metadata about the synthesis
     """
+    request.user_id = access.bind_user(request.user_id)
     try:
         logger.info(
             "Search summary request: query_chars=%d, articles=%d",
@@ -96,8 +99,18 @@ async def clear_search_cache(
     **Returns:**
     Number of cache entries cleared
     """
+    from utilities.cache import is_safe_cache_pattern
+
+    if not is_safe_cache_pattern(pattern, "search_summary:"):
+        raise InvalidError(
+            detail="pattern must be 'search_summary:*' or 'search_summary:<hash>'"
+        )
     try:
-        cleared = search_summarizer.clear_cache(pattern=pattern)
+        cleared = await asyncio.to_thread(
+            search_summarizer.cache_manager.clear_pattern,
+            pattern,
+            prefix="search_summary:",
+        )
         return {
             "message": f"Cache cleared successfully",
             "pattern": pattern,

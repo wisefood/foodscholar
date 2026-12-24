@@ -28,11 +28,24 @@ from models.qa import (
 from services.qa_service import QAService
 from services.qa_review_service import QA_REVIEW_SERVICE
 from services.memory_service import MEMORY_SERVICE
+import access
 from exceptions import GatewayTimeoutError, InvalidError, InternalError, NotFoundError
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/qa", tags=["Question Answering"])
+
+
+def _bound(request: QARequest) -> QARequest:
+    """The request acting only as the caller the gateway vouched for.
+
+    A no-op until identity assertions are on; then user_id and member_id come
+    from the assertion, and a body naming someone else is refused (403).
+    """
+    user_id, member_id = access.bind_subject(request.user_id, request.member_id)
+    if (user_id, member_id) == (request.user_id, request.member_id):
+        return request
+    return request.model_copy(update={"user_id": user_id, "member_id": member_id})
 
 # One switch, read in one place (config.py, default off). This used to read
 # the environment itself with a default of "true", so the code default and the
@@ -77,6 +90,7 @@ async def ask_question(request: QARequest):
     }
     ```
     """
+    request = _bound(request)
     try:
         # Never the question text: it is health information, and this line is
         # joined to an identity by its request id.
@@ -151,6 +165,7 @@ async def ask_question_stream(request: QARequest):
     """
     from services.qa_pipeline.streaming import sse_frames
 
+    request = _bound(request)
     logger.info(
         "QA stream request: mode=%s, question_chars=%d",
         request.mode, len(request.question),
@@ -196,10 +211,11 @@ async def decide_memory(request: MemoryDecisionRequest):
     ``source: "foodscholar"`` provenance; a decline is recorded in
     ``memory_optouts`` so neither FoodScholar nor FoodChat re-asks.
     """
+    member_id = access.require_member(request.member_id)
     try:
         applied = await asyncio.to_thread(
             MEMORY_SERVICE.decide,
-            request.member_id,
+            member_id,
             request.suggestion.kind,
             request.suggestion.value,
             request.decision,
@@ -335,6 +351,9 @@ async def submit_feedback(request: QAFeedbackRequest):
     }
     ```
     """
+    user_id, member_id = access.bind_subject(request.user_id, request.member_id)
+    if (user_id, member_id) != (request.user_id, request.member_id):
+        request = request.model_copy(update={"user_id": user_id, "member_id": member_id})
     try:
         result = await qa_service.submit_feedback(request)
         return result
@@ -411,6 +430,9 @@ async def get_tips_of_the_day(
     ),
 ):
     """Get 2 did_you_know facts and 2 tips, cached for 30 minutes."""
+    # Personalisation reads the member's profile with FoodScholar's service
+    # account, so the member must be the one the gateway vouched for.
+    _, member_id = access.bind_subject(member_id=member_id)
     try:
         # In a worker thread: generating the day's tips takes several model
         # calls, and calling it directly froze the whole server meanwhile, so
@@ -451,6 +473,7 @@ async def get_daily_quiz(
     shape as the tips). Returns an empty list, not an error, when no valid
     question could be generated.
     """
+    _, member_id = access.bind_subject(member_id=member_id)
     try:
         return await asyncio.to_thread(
             qa_service.get_daily_quiz,
@@ -473,9 +496,20 @@ async def clear_qa_cache(
         description="Cache key pattern to clear",
     )
 ):
-    """Clear cached Q&A responses."""
+    """Clear cached Q&A responses.
+
+    Only Q&A answer keys: the pattern must be ``qa:*`` or ``qa:<hash>``. It used
+    to be any Redis pattern, run through KEYS, on a Redis that also holds
+    sessions and job queues.
+    """
+    from utilities.cache import is_safe_cache_pattern
+
+    if not is_safe_cache_pattern(pattern, "qa:"):
+        raise InvalidError(detail="pattern must be 'qa:*' or 'qa:<hash>'")
     try:
-        cleared = qa_service.cache_manager.clear_pattern(pattern)
+        cleared = await asyncio.to_thread(
+            qa_service.cache_manager.clear_pattern, pattern, prefix="qa:"
+        )
         return {
             "message": "Cache cleared successfully",
             "pattern": pattern,

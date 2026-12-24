@@ -57,6 +57,19 @@ class Config:
         # on debug output never also starts writing personal data to the logs.
         # Parameters are hidden even when it is on (hide_parameters=True).
         self.settings["SQL_ECHO"] = os.getenv("SQL_ECHO", "false").lower() == "true"
+        # The gateway's signed identity (see identity.py). Set the same value
+        # here and on the gateway to make identity and roles come only from
+        # the X-WiseFood-Identity header; unset keeps today's trust-the-body
+        # behaviour, with a warning at startup.
+        self.settings["FOODSCHOLAR_ASSERTION_SECRET"] = os.getenv(
+            "FOODSCHOLAR_ASSERTION_SECRET", ""
+        ).strip()
+        # Browsers never call FoodScholar directly (the UI goes through the
+        # gateway), so cross-origin access is off unless origins are listed.
+        # It used to be "*" with credentials.
+        self.settings["CORS_ALLOW_ORIGINS"] = _csv_list(
+            os.getenv("CORS_ALLOW_ORIGINS", "")
+        )
         # Baked in at image build (Dockerfile ARG, set by CI); the image ships
         # without .git, so this is the only way a running service knows it.
         self.settings["GIT_COMMIT"] = os.getenv("GIT_COMMIT", "unknown")

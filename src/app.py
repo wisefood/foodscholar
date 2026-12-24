@@ -1,9 +1,11 @@
 """FoodScholar API - Main Application."""
 
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 import os
 import logging
+import access
+import identity
 import logsys
 import obs_context
 import wf_telemetry
@@ -57,6 +59,7 @@ wf_telemetry.TELEMETRY.start(app="foodscholar")
 async def lifespan(app: FastAPI):
     """Handle startup and shutdown events."""
     # Startup
+    identity.log_startup_mode()
     init_db()
 
     # Open the knowledge graph stores, if this deployment serves the graph.
@@ -190,16 +193,28 @@ FoodScholar: AI-powered scientific literature assistant for food science.
     """,
     version="1.0.0",
     debug=config.settings["DEBUG"],
+    # Every route's declared access policy (access.py), applied once the
+    # gateway's identity assertions are switched on.
+    dependencies=[Depends(access.enforce_route_policy)],
 )
 
-# Add CORS middleware
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],  # Configure appropriately for production
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+# Cross-origin access only for origins listed in CORS_ALLOW_ORIGINS. The UI
+# reaches FoodScholar through the gateway, never from the browser, so the
+# default is none. ("*" with credentials, as before, let any web page drive
+# this API from a visitor's browser.)
+_cors_origins = config.settings.get("CORS_ALLOW_ORIGINS") or []
+if _cors_origins:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=_cors_origins,
+        allow_credentials="*" not in _cors_origins,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+# Verify the gateway's signed identity once per request (identity.py). A
+# no-op until FOODSCHOLAR_ASSERTION_SECRET is set.
+app.add_middleware(identity.IdentityMiddleware)
 
 # Adopt the gateway's X-Request-Id (or mint one for a direct caller). Added
 # last, so it sits outermost and the id exists before anything else can log.
