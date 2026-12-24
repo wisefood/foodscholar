@@ -48,7 +48,15 @@ class Config:
         """Read environment variables and store them in settings."""
         self.settings["HOST"] = os.getenv("HOST", "0.0.0.0")
         self.settings["PORT"] = int(os.getenv("PORT", 8000))
-        self.settings["DEBUG"] = os.getenv("DEBUG", "true").lower() == "true"
+        # Off unless asked for. It used to default to true, and production
+        # never set it: FastAPI then answered unhandled errors with a traceback
+        # page instead of the error handler, and every SQL statement was logged
+        # with its parameters (questions, user and member ids, answers).
+        self.settings["DEBUG"] = os.getenv("DEBUG", "false").lower() == "true"
+        # SQL statement logging, deliberately separate from DEBUG so turning
+        # on debug output never also starts writing personal data to the logs.
+        # Parameters are hidden even when it is on (hide_parameters=True).
+        self.settings["SQL_ECHO"] = os.getenv("SQL_ECHO", "false").lower() == "true"
         # Baked in at image build (Dockerfile ARG, set by CI); the image ships
         # without .git, so this is the only way a running service knows it.
         self.settings["GIT_COMMIT"] = os.getenv("GIT_COMMIT", "unknown")

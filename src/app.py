@@ -305,5 +305,5 @@ if __name__ == "__main__":
         app,
         host=config.settings["HOST"],
         port=config.settings["PORT"],
-        log_level="debug" if config.settings["DEBUG"] else "info",
+        log_level="info",
     )

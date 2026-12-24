@@ -1,7 +1,6 @@
 """Q&A API endpoints for non-contextual question answering."""
 import asyncio
 import logging
-import os
 from fastapi import APIRouter, Query
 from fastapi.responses import StreamingResponse
 from typing import Optional
@@ -35,9 +34,10 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/qa", tags=["Question Answering"])
 
-qa_service = QAService(
-    cache_enabled=os.getenv("CACHE_ENABLED", "true").lower() == "true"
-)
+# One switch, read in one place (config.py, default off). This used to read
+# the environment itself with a default of "true", so the code default and the
+# config default disagreed.
+qa_service = QAService(cache_enabled=bool(config.settings["CACHE_ENABLED"]))
 
 
 @router.post("/ask", response_model=QAResponse)
