@@ -31,6 +31,7 @@ from models.qa import (
     ResearchNote,
     SubQuestionFilters,
 )
+from services import health_safety
 from services.qa_pipeline import ablation
 from services.qa_pipeline import progress as research_progress
 from services.qa_pipeline import ranking, relevance, retrieval
@@ -313,6 +314,63 @@ async def run_pipeline(
         (thread_context or {}).get("clarification"),
     )
     answered_ids = service._answered_clarification_ids(thread_context, request)
+
+    # ---- Safety -----------------------------------------------------------
+    # Decided in code, before any model is asked: a question FoodScholar must
+    # not give instructions for (self-harm, eating-disorder behaviours,
+    # prolonged fasting, home-made infant formula, replacing a medicine) gets
+    # a fixed, localised answer with a referral. Never cached.
+    safety = health_safety.assess(effective_question)
+    if safety.refusal:
+        refusal = health_safety.refusal_answer(safety.refusal, request.language)
+        yield emit("answer_started", {"model": refusal.model_used, "safety": "refused"})
+        yield emit("answer_delta", {"text": refusal.answer})
+        yield emit(
+            "citations",
+            {"citations": [], "confidence": refusal.confidence, "follow_up_suggestions": None},
+        )
+        yield emit(
+            "step",
+            steps.add(
+                "answer",
+                "Answered with a safety notice",
+                detail="This question is answered with fixed guidance and a referral.",
+            ).model_dump(),
+        )
+        response = QAResponse(
+            question=effective_question,
+            mode=request.mode,
+            primary_answer=refusal,
+            retrieved_sources=[],
+            follow_up_suggestions=None,
+            generated_at=datetime.now().isoformat(),
+            cache_hit=False,
+            request_id=request_id,
+            qa_thread_id=request.qa_thread_id,
+            needs_clarification=False,
+            clarification=None,
+            user_context=user_context,
+            reasoning_steps=steps.snapshot(),
+            conversation_context=ConversationContext(
+                summary=conversation_summary,
+                notes=prior_notes,
+                turn_count=len(conversation_state["turns"]) + 1,
+            ),
+        )
+        await service._persist_request(
+            request.model_copy(
+                update={"question": effective_question, "retriever": effective_retriever}
+            ),
+            response,
+            effective_model,
+            False,
+            None,
+            pipeline_meta={"mode": "agentic", "safety": safety.as_meta()},
+        )
+        if request.qa_thread_id and request.clarification_response:
+            await asyncio.to_thread(service._clear_qa_thread, request.qa_thread_id)
+        yield emit("done", response.model_dump())
+        return
 
     # ---- Plan -------------------------------------------------------------
     from agents.qa_planner import QAPlannerAgent, build_fallback_pipeline_plan
@@ -1067,6 +1125,24 @@ async def run_pipeline(
             final_answer = event["answer"]
             follow_ups = event["follow_ups"]
             claim_verdict_value = event.get("claim_verdict")
+    # Deterministic notes, appended in code rather than left to the model:
+    # a localised health caveat when the question touches a high-risk topic
+    # (or the planner rated it high risk), and a label when retrieval was off.
+    safety = health_safety.assess(
+        effective_question,
+        planner_risk=plan.risk_level,
+        planner_flags=plan.safety_flags,
+    )
+    if final_answer is not None and not final_event.get("failed"):
+        notes = [health_safety.caveat_text(safety, request.language)]
+        if effective_retriever == "no_rag":
+            notes.append(health_safety.general_knowledge_note(request.language))
+        added = "\n\n".join(n for n in notes if n)
+        if added:
+            yield emit("answer_delta", {"text": "\n\n" + added})
+            final_answer = final_answer.model_copy(
+                update={"answer": health_safety.with_caveat(final_answer.answer, added)}
+            )
     state.timings_ms["answer"] = int((time.monotonic() - answer_started) * 1000)
     state.timings_ms["total"] = int((time.monotonic() - started) * 1000)
 
@@ -1173,7 +1249,7 @@ async def run_pipeline(
         effective_model,
         effective_rag,
         None,
-        pipeline_meta=state.pipeline_meta(),
+        pipeline_meta={**state.pipeline_meta(), "safety": safety.as_meta()},
     )
     if request.qa_thread_id and request.clarification_response:
         await asyncio.to_thread(service._clear_qa_thread, request.qa_thread_id)

@@ -28,6 +28,7 @@ from models.session import (
     FoodFactsResponse,
 )
 from services.session_store import SESSION_STORE
+from services import health_safety
 import access
 from exceptions import InternalError
 
@@ -167,8 +168,11 @@ SCHEMA GUARDRAILS:
 - If unsure about a claim, lower confidence; do not invent sources.
 
 Be honest about your confidence level. If you're not certain, mark confidence as 'medium' or 'low'.
-For references, cite general knowledge sources like 'USDA Nutritional Database', 'culinary science',
-'food chemistry research', etc.{context_section}
+References describe the KIND of knowledge an answer rests on, honestly labelled: use source_type
+"culinary knowledge" or "nutritional database" with a plain description such as "general
+nutrition knowledge" or "standard food composition values". Never name a specific study, author,
+database entry, guideline document or URL you have not been given: you have no sources in this
+chat, and an invented reference misleads.{context_section}
 
 GREETING: If this is the first message from the user, greet them warmly and acknowledge their context
 if provided without making them feel uncomfortable by repeating it. Ask them what food-related questions they have."""
@@ -265,17 +269,32 @@ async def chat(request: ChatRequest):
     first_message = _is_first_user_message(session_data["messages"])
     session_title = None
 
+    # The same deterministic safety layer as Q&A (FS-8): a refused question
+    # never reaches the model; a high-risk one gets a fixed caveat.
+    safety = health_safety.assess(request.message)
+    language = health_safety.guess_language(request.message)
+
     try:
-        chain = create_structured_chain(session_data, request.max_history)
-        response = chain.invoke(
-            {"input": request.message},
-            config=build_trace_config(
-                run_name="session-chat",
-                session_id=request.session_id,
-                user_id=request.user_id,
-                tags=["session-chat"],
-            ),
-        )
+        if safety.refusal:
+            response = FoodFactsResponse(
+                answer=health_safety.refusal_text(safety.refusal, language),
+                facts=[],
+                references=[],
+            )
+        else:
+            chain = create_structured_chain(session_data, request.max_history)
+            response = chain.invoke(
+                {"input": request.message},
+                config=build_trace_config(
+                    run_name="session-chat",
+                    session_id=request.session_id,
+                    user_id=request.user_id,
+                    tags=["session-chat"],
+                ),
+            )
+            response.answer = health_safety.with_caveat(
+                response.answer, health_safety.caveat_text(safety, language)
+            )
 
         session_data["messages"].append({"type": "human", "content": request.message})
         session_data["messages"].append(

@@ -968,7 +968,7 @@ class QAService:
         # deployment's, for this request only (refused unless enabled).
         with ablation.active(self._ablation_overlay(request)):
             if str(config.settings.get("QA_PIPELINE_MODE", "agentic")).lower() == "legacy":
-                return await self._answer_question_legacy(request)
+                return await self._answer_question_legacy_safely(request)
 
             final: Optional[QAResponse] = None
             async for event in self.run_pipeline(request):
@@ -978,6 +978,39 @@ class QAService:
             if final is None:  # pragma: no cover - the pipeline always terminates
                 raise RuntimeError("QA pipeline produced no terminal event")
             return final
+
+    async def _answer_question_legacy_safely(self, request: QARequest) -> QAResponse:
+        """The legacy flow behind the same deterministic safety layer (FS-8)."""
+        from services import health_safety
+
+        safety = health_safety.assess(request.question)
+        if safety.refusal:
+            return QAResponse(
+                question=request.question,
+                mode=request.mode,
+                primary_answer=health_safety.refusal_answer(
+                    safety.refusal, request.language
+                ),
+                retrieved_sources=[],
+                generated_at=datetime.now().isoformat(),
+                cache_hit=False,
+                request_id=str(uuid.uuid4()),
+                qa_thread_id=self.bind_thread(request).qa_thread_id,
+                needs_clarification=False,
+            )
+        response = await self._answer_question_legacy(request)
+        if response.needs_clarification:
+            return response
+        caveat = health_safety.caveat_text(safety, request.language)
+        if caveat:
+            response.primary_answer = response.primary_answer.model_copy(
+                update={
+                    "answer": health_safety.with_caveat(
+                        response.primary_answer.answer, caveat
+                    )
+                }
+            )
+        return response
 
     def _ablation_overlay(self, request: QARequest) -> Dict[str, Any]:
         """The request's ablation settings, typed; InvalidError when refused."""
